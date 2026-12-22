@@ -2,10 +2,12 @@
 // xstore.s — experts that live on disk (docs/DESIGN.ru.md)
 //
 // A model file with HDR_FLAG_XSTORE has no expert rows. They are in one or two
-// store files: each expert's repacked gate/up and down rows in one run of
-// bytes, all runs of one size. This module keeps as many experts in memory as
-// it is given (--xs-mem), in slots of that size which any expert of any layer
-// can take, and reads the others when a layer needs them.
+// store files, repacked as the kernels read them: an expert has two parts, its
+// gate/up and its down rows, and each part is in one of the files or in both.
+// With one part of every expert on each disk the two are read side by side.
+// This module keeps as many experts in memory as it is given (--xs-mem), in
+// slots of one size which any expert of any layer can take, and reads the
+// others when a layer needs them.
 //
 // - The main thread alone decides. Between two jobs of the pool it names the
 //   experts of the next ones (xs_need for the tokens of a decode pass, xs_pass_*
@@ -26,22 +28,22 @@
         .include "constants.s"
 
         // the store file's header, little-endian
-        .equ XH_VER,    8                       // u32 1 (the magic at 0)
+        .equ XH_VER,    8                       // u32 2 (the magic at 0)
         .equ XH_LAYERS, 16                      // u32
         .equ XH_NEXP,   20                      // u32 experts a layer
         .equ XH_EB,     24                      // u32 bytes of an expert
-        .equ XH_GUB,    28                      // u32 of its gate/up, down right after
+        .equ XH_GUB,    28                      // u32 of its gate/up rows
         .equ XH_TAB,    32                      // u64 offset of the table
-        .equ XH_FIRST,  40                      // u64 of the first expert
-        .equ XH_COUNT,  48                      // u64 experts in this file
+        .equ XH_FIRST,  40                      // u64 of the first part
+        .equ XH_COUNT,  48                      // u64 parts in this file
         .equ XH_SIZE,   56                      // u64 bytes of the file
         .equ XH_ID,     64                      // u64 the model's HDR_XS_ID
         // its table: [layers][experts] of
-        .equ XE_PLACE,  0                       // u32 place in the file + 1, 0: not here
-        .equ XE_CGU,    4                       // u32 CRC-32 of the gate/up rows
-        .equ XE_CDN,    8                       // u32 of the down rows
-        .equ XE_RANK,   12                      // u32 place by popularity
-        .equ XE_SHIFT,  4
+        .equ XE_AT,     0                       // u32 [2]: where the gate/up, the down
+                                                // rows are, in 4096 bytes; 0: not here
+        .equ XE_CRC,    8                       // u32 [2]: their CRC-32
+        .equ XE_RANK,   16                      // u32 place by popularity
+        .equ XE_SHIFT,  5
 
         .equ XS_DEVS,   2
         .ifndef XS_RING
@@ -185,18 +187,20 @@ xs_open:
 10:     add     x26, x26, #1
         cmp     x26, #XS_DEVS
         b.lo    9b
-        ADR_L   x9, xs_dev                      // every expert in one of them
+        ADR_L   x9, xs_dev                      // every part in one of them
         ldr     x10, [x9, #XD_TAB]
         ldr     x11, [x9, #(XD_SZ + XD_TAB)]
         mov     x12, #0
-11:     mov     w13, #0
-        mov     w14, #0
+11:     movi    v0.2s, #0
+        movi    v1.2s, #0
         cbz     x10, 12f
-        ldr     w13, [x10], #(1 << XE_SHIFT)
+        ldr     d0, [x10], #(1 << XE_SHIFT)     // XE_AT
 12:     cbz     x11, 13f
-        ldr     w14, [x11], #(1 << XE_SHIFT)
-13:     orr     w13, w13, w14
-        cbnz    w13, 14f
+        ldr     d1, [x11], #(1 << XE_SHIFT)
+13:     orr     v0.8b, v0.8b, v1.8b
+        cmeq    v0.2s, v0.2s, #0
+        fmov    x13, d0
+        cbz     x13, 14f
         XSERR   xs_m_missing
 14:     add     x12, x12, #1
         cmp     x12, x25
@@ -457,7 +461,7 @@ xs_file:
         cmp     x9, x10
         b.ne    9f
         ldr     w9, [x24, #XH_VER]
-        cmp     w9, #1
+        cmp     w9, #2
         b.ne    9f
         ADR_L   x11, g_ctx                      // the model's shape and number
         ldr     x9, [x11, #CTX_N_LAYERS]
@@ -478,21 +482,11 @@ xs_file:
         ldr     x10, [x24, #XH_ID]
         cmp     x9, x10
         b.ne    9f
-        ldr     x9, [x24, #XH_SIZE]             // whole, its experts inside
+        ldr     x9, [x24, #XH_SIZE]             // whole
         cmp     x9, x23
         b.ne    9f
-        ldp     x10, x11, [x24, #XH_FIRST]      // first, count
-        orr     x12, x10, x23
-        tst     x12, #4095
+        tst     x23, #4095
         b.ne    9f
-        ldr     x12, [x21, #XS_KEYS]
-        cmp     x11, x12
-        b.hi    9f
-        ldr     x13, [x21, #XS_EB]
-        madd    x12, x11, x13, x10
-        cmp     x12, x23
-        b.hi    9f
-        str     x10, [x20, #XD_FIRST]
         ldr     x9, [x21, #XS_KEYS]             // the table
         lsl     x9, x9, #XE_SHIFT
         add     x9, x9, #4095
@@ -515,13 +509,27 @@ xs_file:
         ldr     x3, [x24, #XH_TAB]
         bl      xs_pread
         cbnz    x0, 9f
-        ldr     x9, [x20, #XD_TAB]              // every place inside the file
-        ldr     x10, [x21, #XS_KEYS]
-        ldr     x11, [x24, #XH_COUNT]
-3:      ldr     w12, [x9], #(1 << XE_SHIFT)
+        ldr     x9, [x20, #XD_TAB]              // every part inside the file, after
+        ldr     x10, [x21, #XS_KEYS]            // its table
+        ldr     x11, [x24, #XH_FIRST]
+        ldp     x14, x15, [x21, #XS_EB]
+        sub     x14, x14, x15                   // bytes of a down, x15 of a gate/up
+3:      ldp     w12, w13, [x9], #(1 << XE_SHIFT)
+        cbz     x12, 4f
+        lsl     x12, x12, #12
         cmp     x12, x11
+        b.lo    9f
+        add     x12, x12, x15
+        cmp     x12, x23
         b.hi    9f
-        subs    x10, x10, #1
+4:      cbz     x13, 5f
+        lsl     x13, x13, #12
+        cmp     x13, x11
+        b.lo    9f
+        add     x13, x13, x14
+        cmp     x13, x23
+        b.hi    9f
+5:      subs    x10, x10, #1
         b.ne    3b
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -791,42 +799,41 @@ xs_load:
         ldp     x12, x17, [x19, #XS_EB]         // bytes of an expert, of its gate/up
         ldr     x10, [x19, #XS_ARENA]
         madd    x23, x21, x12, x10              // the slot's rows
-        ADR_L   x24, xs_dev                     // on the fast disk, else the second
-        ldr     x9, [x24, #XD_TAB]
-        cbz     x9, 3f
-        add     x9, x9, x20, lsl #XE_SHIFT
-        ldr     w10, [x9, #XE_PLACE]
-        cbnz    w10, 4f
-3:      add     x24, x24, #XD_SZ
-        ldr     x9, [x24, #XD_TAB]
-        add     x9, x9, x20, lsl #XE_SHIFT
-        ldr     w10, [x9, #XE_PLACE]
-4:      sub     w10, w10, #1
-        ldr     x11, [x24, #XD_FIRST]
-        madd    x11, x10, x12, x11              // its offset there
         ldr     x13, [x19, #XS_CHECK]           // 0: the sums compared at an expert's
-        cbnz    x13, 5f                         // first read, 1: never, 2: always
+        cbnz    x13, 3f                         // first read, 1: never, 2: always
         ldr     x14, [x19, #XS_SEEN]
         ldrb    w13, [x14, x20]
         mov     w15, #1
         strb    w15, [x14, x20]
         eor     w13, w13, #1
-        b       6f
-5:      lsr     x13, x13, #1
-6:      ldr     x14, [x24, #XD_HEAD]
-        ldr     w18, [x9, #XE_CGU]
-        ldr     w9, [x9, #XE_CDN]
-        mov     x10, #0                         // gate/up, then down: x17 bytes at
-7:      mov     x16, x23                        // x23, x11 in the file, CRC-32 w18
+        b       4f
+3:      lsr     x13, x13, #1
+4:      mov     x10, #0                         // gate/up, then down: x17 bytes to x23
+5:      ADR_L   x24, xs_dev                     // from the fast disk, else the second
+        ldr     x9, [x24, #XD_TAB]
+        cbz     x9, 6f
+        add     x9, x9, x20, lsl #XE_SHIFT
+        ldr     w11, [x9, x10, lsl #2]          // XE_AT
+        cbnz    w11, 61f
+6:      add     x24, x24, #XD_SZ
+        ldr     x9, [x24, #XD_TAB]
+        add     x9, x9, x20, lsl #XE_SHIFT
+        ldr     w11, [x9, x10, lsl #2]
+61:     lsl     x11, x11, #12                   // where it is there
+        add     x9, x9, #XE_CRC
+        ldr     w18, [x9, x10, lsl #2]
+        ldr     x14, [x24, #XD_HEAD]
+        mov     x16, x23
         lsr     x0, x17, #1                     // a half
-71:     ldr     x15, [x24, #XD_RINGP]
+        mov     w3, #XS_HALVES
+7:      ldr     x15, [x24, #XD_RINGP]
         and     x1, x14, #(XS_RING - 1)
         add     x15, x15, x1, lsl #XR_SHIFT
         add     x1, x15, #XR_BUSY
-72:     ldar    w2, [x1]                        // the ring is full: until this one's
+71:     ldar    w2, [x1]                        // the ring is full: until this one's
         cbz     w2, 8f                          // request of a round ago is finished
         yield
-        b       72b
+        b       71b
 8:      stp     x23, x11, [x15, #XR_DST]
         str     x22, [x15, #XR_FLAG]
         mov     w1, #1
@@ -838,24 +845,24 @@ xs_load:
         stlr    x14, [x24]                      // XD_HEAD: after the request
         add     x23, x23, x0
         add     x11, x11, x0
-        add     x10, x10, #1
-        tbnz    x10, #0, 71b                    // its other half
-        add     x22, x22, #4
-        sub     x17, x12, x17
-        mov     w18, w9
-        cmp     x10, #(2 * XS_HALVES)
-        b.lo    7b
+        subs    w3, w3, #1
+        b.ne    7b
         add     x9, x24, #XD_KICK
-        mov     w10, #1
-        ldaddal w10, w11, [x9]
+        mov     w1, #1
+        ldaddal w1, w2, [x9]
         dmb     ish                             // before the look at XD_SLEEP
-        ldr     w10, [x24, #XD_SLEEP]
-        cbz     w10, 81f
+        ldr     w1, [x24, #XD_SLEEP]
+        cbz     w1, 81f
         mov     x0, x9
         mov     x1, #FUTEX_WAKE_PRIVATE
         mov     x2, #0x7fffffff
         SYSCALL SYS_futex
-81:     mov     x0, #0
+81:     add     x22, x22, #4
+        sub     x17, x12, x17
+        add     x10, x10, #1
+        cmp     x10, #2
+        b.lo    5b
+        mov     x0, #0
         b       91f
 9:      mov     x0, #-1
 91:     ldp     x23, x24, [sp, #48]
