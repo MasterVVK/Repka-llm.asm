@@ -26,6 +26,9 @@
 //   when the next one names its experts, with no job running.
 // - The --xs-keep most popular experts keep their slots for good. With just
 //   these on a slow second disk it is read at the start only.
+// - --load-rate: a disk that fails when it is read fast is read one request at
+//   a time and at that pace: the mapped files, into the page cache before they
+//   are used (xs_warm), and the second disk's experts of the start.
 // ============================================================================
         .include "constants.s"
 
@@ -62,6 +65,10 @@
         .equ MAP_HUGETLB, 0x40000
         .equ O_DIRECT,  0x10000
         .equ SYS_nanosleep, 101
+        .equ SYS_fadvise64, 223
+        .equ POSIX_FADV_RANDOM, 1
+        .equ XS_WARM,   (1 << 20)               // xs_warm's request
+        .equ XS_SLACK,  50000000                // ns of delay that xs_pace makes up for
 
         // a request, a cache line
         .equ XR_DST,    0
@@ -110,7 +117,8 @@
         .text
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run
-        .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_parse_cpus
+        .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
+        .global xs_parse_cpus, xs_warm
 
 // void xs_open(void): for a model whose experts are in store files: the files
 // of --xs and --xs2 checked against it, memory for --xs-mem MiB of experts, the
@@ -345,6 +353,12 @@ xs_open:
 23:     ldr     x9, [x20, #XD_TAB]              // the threads find them
         cbz     x9, 25f
         mov     x23, x27
+        ADR_L   x9, (xs_dev + XD_SZ)            // (--load-rate: one request at a time
+        ADR_L   x10, xs_opt_rate                // to the second)
+        ldr     x10, [x10]
+        cmp     x20, x9
+        ccmp    x10, #0, #4, eq
+        csinc   x23, x23, xzr, eq
 24:     mov     x0, #XS_STACK
         bl      sys_mmap_anon
         cmn     x0, #4096
@@ -576,6 +590,86 @@ xs_pread:
 2:      mov     x0, #0
         ret
 3:      mov     x0, #-1
+        ret
+
+// void xs_warm(const char *path x0): with --load-rate the whole file into the
+// page cache, front to back, XS_WARM bytes at a time and without reads ahead.
+// Nothing for path 0; a file that cannot be read is left to the one who maps it.
+xs_warm:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ADR_L   x9, xs_opt_rate
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        cbz     x0, 9f
+        bl      sys_open_ro
+        tbnz    x0, #63, 9f
+        mov     x19, x0                         // fd
+        mov     x1, #0
+        mov     x2, #0
+        mov     x3, #POSIX_FADV_RANDOM
+        SYSCALL SYS_fadvise64
+        mov     x0, #XS_WARM
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        mov     x20, x0
+        mov     x21, #0                         // the offset
+1:      mov     x0, x19
+        mov     x1, x20
+        mov     x2, #XS_WARM
+        mov     x3, x21
+        SYSCALL SYS_pread64
+        cmp     x0, #0
+        b.le    2f
+        add     x21, x21, x0
+        bl      xs_pace
+        b       1b
+2:      mov     x0, x20
+        mov     x1, #XS_WARM
+        bl      sys_munmap
+8:      mov     x0, x19
+        bl      sys_close
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void xs_pace(uint64 bytes x0): waits until so many bytes, just read, have
+// taken the time that --load-rate gives them. A delay is made up for by
+// XS_SLACK at most, so there are no bursts after one.
+xs_pace:
+        stp     x29, x30, [sp, #-48]!
+        str     x19, [sp, #16]
+        ADR_L   x9, xs_opt_rate
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        mov     x10, #1000                      // MB/s: ns = bytes x 1000 / rate
+        mul     x10, x0, x10
+        udiv    x19, x10, x9
+        bl      sys_clock_ns
+        ADR_L   x9, xs_due                      // when the bytes before were due
+        ldr     x10, [x9]
+        cmp     x10, #0                         // (the first ones: now)
+        csel    x10, x0, x10, eq
+        ldr     x11, =XS_SLACK
+        sub     x11, x0, x11
+        cmp     x10, x11
+        csel    x10, x10, x11, hi
+        add     x10, x10, x19
+        str     x10, [x9]
+        subs    x10, x10, x0
+        b.le    9f
+        ldr     x11, =1000000000
+        udiv    x12, x10, x11
+        msub    x13, x12, x11, x10
+        stp     x12, x13, [sp, #32]             // timespec
+        add     x0, sp, #32
+        mov     x1, #0
+        SYSCALL SYS_nanosleep
+9:      ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #48
         ret
 
 // uint32 xs_crc32(const void *p x0, uint64 len x1) -> w0 = the CRC-32 (zlib's)
@@ -887,7 +981,12 @@ xs_load:
         ldp     x29, x30, [sp], #64
         ret
 
-// void xs_drain(void): waits until all requests are finished. Leaf, x9-x13.
+// void xs_drain(void): waits until all requests are finished; xs_drain2: those
+// of the second disk. Leaf, x9-x13.
+xs_drain2:
+        ADR_L   x9, (xs_dev + XD_SZ)
+        mov     x10, #1
+        b       1f
 xs_drain:
         ADR_L   x9, xs_dev
         mov     x10, #XS_DEVS
@@ -969,7 +1068,17 @@ xs_fill:
         mov     w10, #2
         strb    w10, [x9, x0]
 71:     bl      xs_load
-        add     x22, x22, #1
+        ADR_L   x9, xs_opt_rate                 // --load-rate: the second disk's
+        ldr     x9, [x9]                        // reads one by one, at its pace
+        cbz     x9, 72f
+        bl      xs_drain2
+        ADR_L   x9, (xs_dev + XD_SZ)
+        ldr     x10, [x9, #XD_BYTES]
+        ldr     x11, [x19, #XS_TOLD]            // (0 before the slots are full)
+        str     x10, [x19, #XS_TOLD]
+        sub     x0, x10, x11
+        bl      xs_pace
+72:     add     x22, x22, #1
         cmp     x22, x23
         b.lo    7b
         bl      xs_drain
@@ -1544,6 +1653,8 @@ xs_opt_cpus: .skip 8                                // --xs-cpus, a mask (0: tho
 xs_opt_thr: .skip 8                             // --xs-threads, a disk (0: XS_THR_DEF)
 xs_opt_check: .skip 8                               // --xs-check: 0 first read, 1 never, 2 always
 xs_opt_keep: .skip 8                            // --xs-keep: the experts that stay in memory
+xs_opt_rate: .skip 8                            // --load-rate, MB/s (0: no limit)
+xs_due: .skip 8                                 // xs_pace: ns, when the bytes read were due
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
 xs_late: .skip XS_NMAX * 4

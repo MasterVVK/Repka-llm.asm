@@ -219,6 +219,7 @@ _start:
         FLAG    flg_xsthr, .Lopt_xsthr
         FLAG    flg_xscheck, .Lopt_xscheck
         FLAG    flg_xskeep, .Lopt_xskeep
+        FLAG    flg_loadrate, .Lopt_xsrate
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -420,7 +421,7 @@ _start:
         ADR_L   x1, xs_path
         str     x0, [x1, #8]
         b       .Lnext
-        .irp    o, mem, thr, check, keep
+        .irp    o, mem, thr, check, keep, rate
 .Lopt_xs\o: NEXT_ARG x0
         bl      parse_u64
         ADR_L   x1, xs_opt_\o
@@ -472,7 +473,13 @@ _start:
         cbz     x0, .Lusage
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        ldr     x0, [x24, #O_MODEL]
+        ldr     x0, [x24, #O_TOKENIZE]  // --load-rate: the weights read at its
+        cbnz    x0, 3f                  // pace before they are used
+        .irp    o, O_MODEL, O_MTP, O_MTPPQ, O_HEADPQ
+        ldr     x0, [x24, #\o]
+        bl      xs_warm
+        .endr
+3:      ldr     x0, [x24, #O_MODEL]
         ldr     x1, [x24, #O_CTX]
         ldr     x2, [x24, #O_HP]
         ldr     x3, [x24, #O_NOREPACK]
@@ -2811,6 +2818,7 @@ flg_xscpus: .asciz "--xs-cpus"
 flg_xsthr: .asciz "--xs-threads"
 flg_xscheck: .asciz "--xs-check"
 flg_xskeep: .asciz "--xs-keep"
+flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
@@ -2942,6 +2950,9 @@ msg_usage:
         .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
         .ascii "  --xs-keep <n>        With --xs: the n most popular experts stay in memory (default 0), for a slow second disk\n"
         .ascii "                       that holds just these\n"
+        .ascii "  --load-rate <MB/s>   For a disk that does not bear more: the files of -m, --mtp, --mtp-pq and --head-pq and the\n"
+        .ascii "                       experts that --xs2 gives at the start are read no faster, one request at a time (default 0:\n"
+        .ascii "                       no limit)\n"
         .ascii "  --xs-check <n>       With --xs: an expert's rows compared with their CRC-32: 0 the first time they are read\n"
         .ascii "                       (default), 1 never, 2 always\n"
         .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
