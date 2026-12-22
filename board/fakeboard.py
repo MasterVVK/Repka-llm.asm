@@ -4,6 +4,7 @@ import concurrent.futures, os, re, shutil, signal, subprocess, sys, time
 
 OLD = "[    1.000000] boot\n[  100.500000] mmc0: an old line\n"
 MMC = "[  200.000000] mmc0: running CQE recovery\n"
+POWER = "sys/devices/platform/fe2e0000.mmc/power/"          # of the eMMC's controller
 ZONES = ["soc", "bigcore0", "bigcore1", "littlecore", "center", "gpu", "npu"]
 
 
@@ -17,6 +18,8 @@ class Board:                                    # its sensors, memory and kernel
             self.sectors(n, 1000)
         self.put("sys/class/block/nvme0n1p1/dev", "259:1\n")
         self.put("sys/class/block/mmcblk0p1/dev", "179:1\n")
+        self.put(POWER + "control", "auto\n")
+        self.put(POWER + "runtime_suspended_time", "17215775\n")
         self.mem(12000)
         self.put("dmesg", OLD)
         self.exe("dmesg", f"exec cat {d}/dmesg")
@@ -34,7 +37,9 @@ class Board:                                    # its sensors, memory and kernel
     def mem(self, mib): self.put("proc/meminfo", f"MemTotal: 16000000 kB\nMemFree: 1 kB\nMemAvailable:   {mib * 1024} kB\n")
     def sectors(self, n, w): self.put(f"sys/class/block/{n}/stat", f"1 0 1000 0 1 0 {w} 0 0 0 0\n")
     def klines(self, s): self.put("dmesg", OLD + s)
-
+    def control(self):
+        try: return open(os.path.join(self.d, POWER, "control")).read().strip()
+        except OSError: return None
 
     def disk(self, source, avail, number):          # what findmnt and mountpoint say of the window's disk
         self.put("fm_source", source + "\n"); self.put("fm_avail", f"{avail}\n"); self.put("mp_dev", number + "\n")
@@ -52,6 +57,7 @@ class Window:
         shutil.rmtree(self.d, ignore_errors=True)
         self.a, self.pkg, self.conf = Board(self.d + "/a"), self.d + "/pkg", {}
         self.conf = {"SYS": self.a.d + "/sys", "PROC": self.a.d + "/proc"}
+        self.sleeps = "auto"                    # what the controller's power/control has to be when all is over
         os.makedirs(self.pkg)
 
     def sums(self, names):
@@ -96,6 +102,7 @@ class Window:
             if not re.search(n, t): bad.append(f"no '{n}' in the log")
         for f in self.files:
             if os.path.lexists(f) != stays: bad.append(f"{os.path.basename(f)} is " + ("gone" if stays else "still there"))
+        if self.a.control() != self.sleeps: bad.append(f"power/control is {self.a.control()}, not {self.sleeps}")
         left = [l for l in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.splitlines() if self.d + "/" in l and "ps -eo" not in l]
         if left: bad.append(f"still running: {left[:3]}")
         return bad

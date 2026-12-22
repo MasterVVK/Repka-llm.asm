@@ -9,7 +9,8 @@ How a disk that is not trusted bears the loads of the engine; for board/emmcwin.
   python3 -I diskprobe.py read FILE KIB DEPTH RATE TIMES
         the whole file TIMES times, in requests of KIB (a power of 2, up to 1024), DEPTH at a time, past the page
         cache; RATE 0: no limit
-  python3 -I diskprobe.py cache FILE TIMES            the same through the page cache, as a mapped model is loaded
+  python3 -I diskprobe.py cache FILE TIMES [RATE]     the same through the page cache: as a mapped model is loaded, with
+        RATE as the engine loads its main file with --load-rate: 1 MiB at a time, without reads ahead
 
 What FILE holds is known without a table: each MiB of it is the same MiB of random bytes, turned by a number of
 places of its own. Every byte read is compared. A line a second says how far it is. Standard library alone.
@@ -122,9 +123,11 @@ def read(path, kib, depth, rate, times):
     told.end(f"read by {kib} KiB, {depth} at a time")
 
 
-def cache(path, times):
-    fd, told = os.open(path, os.O_RDONLY), Told()
+def cache(path, times, rate=0):
+    fd, told = os.open(path, os.O_RDONLY), Told(rate)
     size = os.fstat(fd).st_size
+    if rate:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
     for _ in range(times):
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         for at in range(0, size, BLOCK):

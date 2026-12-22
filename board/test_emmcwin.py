@@ -5,7 +5,7 @@ and each way to end early.
   test_emmcwin.py WORK_DIR [CASE...]                WORK_DIR on a file system with O_DIRECT (not a tmpfs)
 """
 import os, shutil, signal, sys
-from fakeboard import Window, run_all
+from fakeboard import POWER, Window, run_all
 
 WORK, ONLY, HERE = os.path.abspath(sys.argv[1]), sys.argv[2:], os.path.dirname(os.path.abspath(__file__))
 MMC = "[  200.000000] mmc0: running CQE recovery\n"
@@ -21,16 +21,29 @@ class Probe(Window):
         self.sums(NAMES)
         self.a.disk("/dev/mmcblk0p1 ext4", 26900000000, "179:1")
         self.files = [self.d + "/probe.bin"]
-        self.conf.update(MNT="/", FILE=self.files[0], MIB=128, RATE=64, START=170, FASTER=250, T_ROWS=3, T_PROMPT=3)
+        self.conf.update(MNT="/", FILE=self.files[0], MIB=128, RATE=64, START=170, T_ROWS=3, T_PROMPT=6, PAGES=200)
 
 
 CASES = {}
 def case(f): CASES[f.__name__] = f; return f
-def stopped(step): return lambda c: (c.during(lambda: c.a.klines(MMC), 0.6, step), c.finish(3, [f"STOP in {step}: the kernel's log: .*CQE recovery", "was the probe: removed"]))[1]
+def stopped(step): return lambda c: (c.during(lambda: c.a.klines(MMC), 0.6, step), c.finish(3, [f"STOP (in|after) {step}: the kernel's log: .*CQE recovery", "was the probe: removed"]))[1]
 
 @case
-def ok(c): c.start(); return c.finish(0, ["every load went without a word", "full: read by 1024 KiB", "was the probe: removed", "memory.max 314572800, memory.swap.max 0"])
-for s in ("write", "rows", "prompt", "start"): CASES["mmc_" + s] = stopped(s)
+def ok(c):
+    seen = []
+    c.during(lambda: seen.append(c.a.control()), 1, "rows")
+    bad = c.finish(0, ["fe2e0000.mmc does not sleep from here on: power/control on, it was auto", "every load went without a word", "start: read by 1024 KiB", "dense: read through the page cache",
+                       "start: rc 0 .*; the controller slept 0 ms", "was the probe: removed", "power/control: auto again", "memory.max 314572800, memory.swap.max 0"])
+    return bad + ([] if seen == ["on"] else [f"power/control was {seen} during the rows"])
+for s in ("write", "rows", "prompt", "start", "dense"): CASES["mmc_" + s] = stopped(s)
+@case
+def awake_before(c): c.sleeps = "on"; c.a.put(POWER + "control", "on\n"); c.start(); return c.finish(0, ["it was on", "power/control: on again"])
+@case
+def no_control(c): c.sleeps = None; os.remove(f"{c.a.d}/{POWER}control"); c.start(); return c.finish(2, ["power/control: n/a: not started"])
+@case
+def cannot_be_set(c): os.chmod(f"{c.a.d}/{POWER}control", 0o444); c.start(); return c.finish(2, ["power/control cannot be set to on: not started"])
+@case
+def slept(c): c.during(lambda: (c.a.put(POWER + "runtime_suspended_time", "17215975\n"), c.a.klines(MMC)), 0.6, "rows"); return c.finish(3, ["STOP in rows: .*CQE recovery; ending it; the controller slept 200 ms"])
 @case
 def wrong_byte(c):
     c.a.exe("systemd-run", f'case "$*" in *-start-*) printf spoiled | dd of={c.files[0]} bs=1 seek=100000000 conv=notrunc 2>/dev/null;; esac; exec /usr/bin/systemd-run --user "$@"')

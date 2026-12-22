@@ -11,9 +11,10 @@
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
 #   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
+#   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
-# res-DATE-TIME/. No service, frequency or setting is touched. Guards: any sensor at 85 C, MemAvailable below 1.5 GiB,
+# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C, MemAvailable below 1.5 GiB,
 # new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time limits, and the eMMC's own: read
 # at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit into MEM and came back page by page.
 # Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
@@ -24,7 +25,7 @@ cd "$HERE" || exit 2
 
 A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
-MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900
+MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE=
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -51,6 +52,7 @@ say "the files have the sizes of window.conf"
 echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 keeper & KEEPER=$!
+[ -n "$AWAKE" ] && stay_awake "$AWAKE"
 
 AT= WAS= FAST=0 PEAK=0
 emmc() { # with every look at the kernel's log: how fast the eMMC is read; what the run has in memory, into memory.txt

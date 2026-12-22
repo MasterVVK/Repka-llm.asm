@@ -10,6 +10,7 @@
 #     FILES                   which of them, and their names: "dense=NAME xs0=NAME xs1=NAME"
 #   KIND=files LIST     whole files by a list of filecopy.py
 #   LEAVE VERIFY_RATE   bytes that have to stay free; MB/s at which the files are read back (0: no limit)
+#   AWAKE               the disk's controller under /sys, when it must not sleep while the window lasts (guard.sh)
 #
 #   source  a connection to the other board that only looks: its sensors, memory and kernel lines
 #   pack    another one, where the sender runs from memory (python3 -c and a memfd: no file is written there). It reads
@@ -24,7 +25,7 @@
 # window early (a guard, a signal, a lost connection, KILL): only what verify has found right stays.
 # Guards, on both boards: any sensor at 85 C, too little MemAvailable, new kernel lines (anything of mmc or nvme,
 # I/O errors, WARNING, BUG, Oops); here also the time limits. Each program runs in a scope of its own with MemoryMax
-# and MemorySwapMax=0. No service, frequency or setting is touched.
+# and MemorySwapMax=0. No service or frequency is touched, and no setting but that of AWAKE.
 # Exit: 0 done, 1 a step failed, 2 not started (the reason in the log), 3 the kernel's log, 5 memory, 6 temperature,
 # 7 time, 8 the other board does not answer, 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
@@ -36,7 +37,7 @@ SRC_FLOOR=512                           # MiB: least MemAvailable of the other b
 RATE=50 VERIFY_RATE=0 LEAVE=            # MB/s, MB/s, bytes
 IO=1024                                 # KiB: the largest request to the disk, one at a time
 MEM=700                                 # MiB: MemoryMax of a step
-KIND= RECIPE= MODEL= OVERLAY= FILES= LIST= PACK_MAX= VERIFY_MAX=
+KIND= RECIPE= MODEL= OVERLAY= FILES= LIST= PACK_MAX= VERIFY_MAX= AWAKE=
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
 DISKS="${DEV##*/}"
@@ -116,6 +117,7 @@ taskset -cp "${A55##*,}" $$ > /dev/null 2>&1    # this script's own work on the 
 read -r _ W0 < <(sectors "${DEV##*/}")
 own "${ALL[@]}" "${PARTS[@]}"           # from here on the files are this window's
 keeper & KEEPER=$!
+[ -n "$AWAKE" ] && stay_awake "$AWAKE"
 export SRC KIND RECIPE MODEL OVERLAY LIST DIR OUTS ONLY RATE IO LEAVE SSH
 step pack "$PACK_MAX" $MEM "$A55" bash ./xspcopy.sh
 if [ "$KIND" = recipe ]; then

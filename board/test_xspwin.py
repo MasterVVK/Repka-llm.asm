@@ -34,7 +34,7 @@ class Case(Window):
 export SYS={self.b.d}/sys PROC={self.b.d}/proc PATH={self.b.d}/bin:$PATH
 case "$*" in *memfd*) echo $$ > {self.b.d}/copy.pid;; *) echo $$ > {self.b.d}/watch.pid;; esac
 exec bash -c "$*"''')
-        self.conf.update(RATE=18)
+        self.conf.update(RATE=18, AWAKE="devices/platform/fe2e0000.mmc")
         self.what = dict(SRC="root@model", MNT=self.mnt, DEV="/dev/nvme0n1p1", DIR=self.mnt, KIND="recipe", MODEL=MODEL, RECIPE="m.xsr", FILES="xs0=m.xs0")
         self.right = {"m.xs0": PREFIX + ".xs0"}
 

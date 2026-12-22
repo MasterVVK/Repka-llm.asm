@@ -6,6 +6,7 @@
 # FLOOR (MiB of MemAvailable that have to stay), DISKS (block devices whose sectors a step reports), ALSO (a function
 # that sets WHY and CODE too, called with every look), WATCH (the PID of a connection, ended with the window), DROPPED
 # (what the log says of a file that is removed).
+# stay_awake is the only thing here that changes a setting of the board, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log, 5 memory, 6 temperature, 7 time, 129 / 130 / 143
 # stopped by HUP / INT / TERM.
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
@@ -99,8 +100,34 @@ stop_step() {
 sectors() { # NAME -> sectors read and written, by the kernel's count
   local a; { read -r -a a < "$SYS/class/block/$1/stat"; } 2>/dev/null; echo "${a[2]:-0} ${a[6]:-0}"
 }
+# A disk's controller that stops its clock after 50 ms without a request, and now and then does not get going again
+# when many requests wait for it at once (the eMMC of the Repka Pi 5: "running CQE recovery").
+SLEEPER=
+stay_awake() { # DEVICE under /sys: its power/control is "on" from here to the window's end, then what it was
+  local c=$SYS/$1/power/control was
+  was=$(rd "$c")
+  case $was in auto | on) ;; *) quit 2 "$c: $was: not started";; esac
+  echo "$c $was" > "$OUT/awake"
+  { echo on > "$c"; } 2>/dev/null
+  [ "$(rd "$c")" = on ] || quit 2 "$c cannot be set to on: not started"
+  SLEEPER=$SYS/$1/power/runtime_suspended_time
+  say "$1 does not sleep from here on: power/control on, it was $was"
+}
+as_it_was() {
+  local c was
+  [ -e "$OUT/awake" ] || return 0
+  read -r c was < "$OUT/awake"
+  { echo "$was" > "$c"; } 2>/dev/null
+  if [ "$(rd "$c")" = "$was" ]; then rm -f "$OUT/awake"; say "$c: $was again"; return 0; fi
+  say "$c IS $(rd "$c"), it was $was: put it back by hand"; return 1
+}
+slept() { # MS: what the log says of the controller's sleep since its count was MS
+  local n; [ -n "$SLEEPER" ] || return 0
+  n=$(rd "$SLEEPER"); [ "$n" != n/a ] && [ "$1" != n/a ] && echo "; the controller slept $((n - $1)) ms"
+}
+
 step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; the script ends when a guard does
-  local name=$1 limit=$2 mib=$3 cpus=$4 t0 n=0 d r w s= cg; shift 4
+  local name=$1 limit=$2 mib=$3 cpus=$4 t0 n=0 d r w s= cg z0; shift 4
   local -A r0 w0
   look all
   [ -n "$WHY" ] && quit $CODE "STOP before $name: $WHY"
@@ -115,6 +142,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   [ $((SECONDS + limit)) -gt "$WINDOW" ] && quit 7 "STOP before $name: $SECONDS s of $WINDOW gone, the step may take $limit"
   say "== $name (at most $limit s and $mib MiB, CPUs $cpus, SoC $SOC C)"
   for d in $DISKS; do read -r "r0[$d]" "w0[$d]" < <(sectors "$d"); done
+  z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
   taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" -p MemorySwapMax=0 \
     -p RuntimeMaxSec=$((limit + 10)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
@@ -130,7 +158,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
       echo "$PID $CG" > "$OUT/step.pid"
     fi
     if [ -n "$WHY" ]; then
-      say "STOP in $name: $WHY; ending it"
+      say "STOP in $name: $WHY; ending it$(slept "$z0")"
       stop_step
       sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
       quit $CODE "$name ended before its end"
@@ -145,6 +173,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
   sed 's/^/  | /' "$OUT/$name.txt" 2>/dev/null
   for d in $DISKS; do read -r r w < <(sectors "$d"); s+="; $d read $(((r - r0[$d]) / 2000)) MB, wrote $(((w - w0[$d]) / 2000)) MB"; done
+  s+=$(slept "$z0")
   temps; avail
   say "$name: rc $STEPRC in $(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }') s; SoC $SOC C, hottest $HOT C ($HOTZ); MemAvailable $AVAIL MiB$s"
   look all
@@ -171,6 +200,7 @@ the_end() {
   trap '' INT TERM HUP
   stop_step
   drop || rc=1
+  as_it_was || rc=1
   if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
     kill "$WATCH" 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$WATCH" 2>/dev/null || break; sleep 0.2; done
@@ -187,7 +217,7 @@ traps() {
   trap 'say "stopped by TERM"; exit 143' TERM
   trap 'say "stopped by HUP"; exit 129' HUP
 }
-keeper() { # the script killed outright (KILL): its trap does not run, so this ends the step and removes the files
+keeper() { # the script killed outright (KILL): its trap does not run, so this does what the_end would
   trap '' INT TERM HUP
   while kill -0 $$ 2>/dev/null; do sleep 1; done
   local p g i f
@@ -195,12 +225,12 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this e
   if [ -n "$g" ] && [ -r "$g/cgroup.procs" ]; then for i in $(cat "$g/cgroup.procs"); do kill -KILL "$i" 2>/dev/null; done; fi
   [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
-  [ -e "$OUT/made" ] || return
-  while read -r f; do
+  [ -e "$OUT/made" ] && while read -r f; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     rm -f -- "$f"
     if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
   done < "$OUT/made"
+  as_it_was
 }
 
 # --- before anything is started ------------------------------------------------------

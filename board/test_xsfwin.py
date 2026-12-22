@@ -32,7 +32,7 @@ class Full(Window):
                          LOAD_RATE=1000, LOAD_BYTES=300000000, MEM=2000, RUNS="(plain one)", run_plain="()", run_one="(--xs-threads 1)")
         self.what["SIZES"] = '"' + " ".join(f"{os.path.getsize(self.what[f])} {self.what[f]}" for f in ("DENSE", "XS0", "XS1", "PLE")) + '"'
         cpu = 4 + 4 * (next(NUMBER) % (os.cpu_count() // 4 - 1))                 # four of its own for each case
-        self.conf.update(MNT0="/optane", ANSWERS=70, A76=f"{cpu}-{cpu + 3}")
+        self.conf.update(MNT0="/optane", AWAKE="devices/platform/fe2e0000.mmc", ANSWERS=70, A76=f"{cpu}-{cpu + 3}")
 
     def start(self):
         open(self.pkg + "/window.conf", "w").write("".join(f"{k}={v}\n" for k, v in self.what.items()))
