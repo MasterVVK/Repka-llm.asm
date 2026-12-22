@@ -4,19 +4,37 @@
 // docs/DESIGN.ru.md, from the pieces of the .asmbin that scripts/xs_send.py
 // sends and by the recipe of scripts/xs_plan.py. Build: build_xspack.sh.
 //
-//   xspack --recipe FILE [--dense FILE] [--xs0 FILE] [--xs1 FILE]   < stream
+//   xspack --recipe FILE [--dense FILE] [--xs0 FILE] [--xs1 FILE]
+//          [--io KIB] [--leave BYTES]   < stream
 //       writes the files that are named (one, two or all three) from a stream
 //       that has at least their pieces. Every piece is checked by the
 //       recipe's CRC-32 as it comes; the experts' rows are repacked by the
 //       engine's own repack_* functions, and the result must have the CRC-32
 //       that NumPy computed for it. A file's header goes in last, after all of
 //       its other bytes are on the disk: a file that was not finished has no
-//       magic number and no reader takes it for whole.
+//       magic number and no reader takes it for whole. Every file system must
+//       have room for its files, and for --leave bytes more, in what it leaves
+//       to ordinary users, whoever runs this: else no file is made or emptied.
 //   xspack --verify [--recipe FILE] [--dense FILE] [--xs0 FILE] [--xs1 FILE]
-//       reads the files back from the disk, past the page cache (O_DIRECT). A
-//       store has the CRC-32 of its experts in its own table and needs no
-//       recipe; with one its header and table are compared too. The dense
-//       file has none and needs the recipe.
+//          [--io KIB] [--rate MB/S]
+//       reads the files back from the disk, past the page cache (O_DIRECT), one
+//       after the other; a damaged one does not keep it from the next. A store
+//       has the CRC-32 of its experts in its own table and needs no recipe;
+//       with one its header and table are compared too. The dense file has
+//       none and needs the recipe, which has one for each of its bytes.
+//
+// For a disk that does not bear much at once:
+//   --io    no request to the disk is larger (a multiple of 4 up to 4096), and
+//           the next one is made when the last one is done: also what goes
+//           through the page cache is then waited for. A request ends at a
+//           multiple of KIB in the file at the latest. The kernel cuts one that
+//           is above /sys/block/DISK/queue/max_sectors_kb and gives the disk
+//           all of its parts at once: for a single command at a time KIB must
+//           not be above that. Without --io a request is a whole piece or part
+//           of an expert, up to 4 MiB with the recipes of xs_plan.py.
+//   --rate  no more than this many MB (10^6 bytes) a second are read, evenly:
+//           after a delay the pace is made up for 0.25 s at most, as in
+//           scripts/xs_send.py. 0, the default: no limit.
 //
 // Exit status: 0 all is right; 1 a damaged or short stream, bytes with another
 // CRC-32, a disk that is full or fails; 2 usage. One thread; under 20 MB of
@@ -25,21 +43,37 @@
         .include "constants.s"
 
         .equ SYS_fcntl,         25
+        .equ SYS_statfs,        43
         .equ SYS_ftruncate,     46
         .equ SYS_fallocate,     47
         .equ SYS_pwrite64,      68
+        .equ SYS_readlinkat,    78
+        .equ SYS_newfstatat,    79
         .equ SYS_fsync,         82
         .equ SYS_sync_file_range, 84
+        .equ SYS_nanosleep,     101
         .equ SYS_fadvise64,     223
         .equ F_SETPIPE_SZ,      1031
+        .equ FADV_RANDOM,       1
         .equ FADV_DONTNEED,     4
         .equ SYNC_RANGE_WRITE,  2
+        .equ SYNC_RANGE_DONE,   7               // write it, and wait until it is there
         .equ O_DIRECT,          0x10000
         .equ O_RDWR_CREAT_TR,   0x242
+        .equ ENOENT,            2
         .equ EINTR,             4
         .equ EINVAL,            22
         .equ ENOSYS,            38
         .equ EOPNOTSUPP,        95
+
+// struct stat and struct statfs of the kernel
+        .equ ST_DEV,            0
+        .equ ST_MODE,           16              // u32
+        .equ ST_BLOCKS,         64              // of 512 bytes
+        .equ SF_BLOCKS,         16              // of SF_FRSIZE bytes, as the next two
+        .equ SF_BFREE,          24
+        .equ SF_BAVAIL,         32              // without root's reserve
+        .equ SF_FRSIZE,         72
 
 // the recipe (scripts/xs_plan.py describes it): header,
         .equ XR_CRC,            12
@@ -104,6 +138,12 @@
         .equ PAGE,              4096
         .equ BIG,               (64 << 20)      // a recipe, a piece, an expert: at most
         .equ SAID_MAX,          20              // damaged parts listed by --verify
+        .equ IO_MAX,            (4096 << 10)    // --io
+        .equ SLACK,             250000000       // ns that --rate makes up for
+
+        // what an option takes: nothing, a string, or a number of units
+        .equ FLAG,              -1
+        .equ STRING,            0
 
         .text
         .global _start
@@ -116,25 +156,31 @@ _start:
         b.le    5f
         ldr     x21, [x20], #8
         sub     x19, x19, #1
-        ADR_L   x22, options                    // [name, where its value goes]
+        ADR_L   x22, options                    // [name, where its value goes, what]
 2:      ldr     x1, [x22]
         cbz     x1, usage
         mov     x0, x21
         bl      str_eq
         cbnz    x0, 3f
-        add     x22, x22, #16
+        add     x22, x22, #24
         b       2b
-3:      ldr     x23, [x22, #8]
-        ADR_L   x9, g_verify
-        cmp     x23, x9
-        b.eq    4f
+3:      ldp     x23, x1, [x22, #8]
+        mov     x0, #1
+        tbnz    x1, #63, 4f                     // FLAG
         cbz     x19, usage
-        ldr     x9, [x20], #8
+        ldr     x0, [x20], #8
         sub     x19, x19, #1
-        str     x9, [x23]
-        b       1b
-4:      mov     x9, #1
-        str     x9, [x23]
+        cbz     x1, 4f                          // STRING
+        bl      number
+        ADR_L   x9, g_io
+        cmp     x23, x9
+        b.ne    4f
+        tst     x0, #(PAGE - 1)
+        b.ne    usage
+        sub     x9, x0, #1                      // (0 is too large then)
+        cmp     x9, #IO_MAX
+        b.hs    usage
+4:      str     x0, [x23]
         b       1b
 5:      ADR_L   x9, g_path
         ldp     x10, x11, [x9]
@@ -144,6 +190,12 @@ _start:
         cbz     x11, usage                      // no file named
         ADR_L   x9, g_verify
         ldr     x19, [x9]
+        ADR_L   x9, g_rate                      // --rate is for --verify alone,
+        ADR_L   x11, g_leave                    // --leave for writing
+        cmp     x19, #0
+        csel    x9, x9, x11, eq
+        ldr     x9, [x9]
+        cbnz    x9, usage
         ADR_L   x9, g_recipe
         ldr     x0, [x9]
         cbz     x0, 6f
@@ -162,6 +214,28 @@ usage:
         bl      say
         mov     x0, #2
         b       sys_exit_group
+
+// uint64 number(const char *s x0, uint64 unit x1) -> s * unit: digits alone, and
+// no more than 64 bits, or usage. Leaf.
+number:
+        mov     x9, #0
+        mov     x10, #10
+        ldrb    w11, [x0], #1
+        cbz     w11, usage
+1:      sub     w11, w11, #'0'
+        cmp     w11, #9
+        b.hi    usage
+        umulh   x12, x9, x10
+        cbnz    x12, usage
+        mul     x9, x9, x10
+        adds    x9, x9, x11
+        b.cs    usage
+        ldrb    w11, [x0], #1
+        cbnz    w11, 1b
+        umulh   x12, x9, x1
+        cbnz    x12, usage
+        mul     x0, x9, x1
+        ret
 
 // ----------------------------------------------------------------------------
 // messages
@@ -333,6 +407,110 @@ io_full:
 3:      sub     x0, x10, x13
 4:      ret
 
+// uint64 request(uint64 off x0, uint64 n x1): how many of n bytes at off in a
+// file the next request to the disk takes: all, or with --io up to its next
+// multiple in the file, so that the pages they lie in are no more than --io
+// either. Leaf.
+request:
+        ADR_L   x9, g_io
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        udiv    x10, x0, x9
+        msub    x10, x10, x9, x0
+        sub     x9, x9, x10
+        cmp     x1, x9
+        csel    x1, x1, x9, lo
+1:      mov     x0, x1
+        ret
+
+// void pace(uint64 n x0): waits until --rate lets n more bytes be read. g_due,
+// when it lets the next ones, falls behind the clock by SLACK at most: a delay
+// is not followed by a longer burst.
+pace:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x9, g_rate
+        ldr     x19, [x9]
+        cbz     x19, 4f
+        ldr     x9, =1000000000
+        mul     x20, x0, x9
+        add     x20, x20, x19
+        sub     x20, x20, #1
+        udiv    x20, x20, x19                   // ns that they take
+1:      bl      sys_clock_ns
+        ADR_L   x9, g_due
+        ldr     x10, [x9]
+        cmp     x10, #0
+        csel    x10, x0, x10, eq                // (the first ones: now)
+        subs    x11, x10, x0
+        b.ls    3f
+        ldr     x9, =1000000000
+        udiv    x12, x11, x9
+        msub    x13, x12, x9, x11
+        stp     x12, x13, [sp, #32]             // s, ns
+        add     x0, sp, #32
+        mov     x1, #0
+        SYSCALL SYS_nanosleep
+        b       1b                              // (a signal may end it early)
+3:      ldr     x11, =SLACK
+        sub     x11, x0, x11
+        cmp     x10, x11
+        csel    x10, x10, x11, hi
+        add     x10, x10, x20
+        str     x10, [x9]
+4:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// int64 read_disk(int fd x0, void *buf x1, uint64 n x2, uint64 off x3) -> bytes
+// read, fewer where the file ends, or -errno: by --io and --rate
+read_disk:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x21, x2                         // left
+        mov     x22, x3
+        mov     x23, x1
+1:      mov     x0, x22
+        mov     x1, x21
+        bl      request
+        mov     x24, x0
+        bl      pace
+        mov     x0, x19
+        mov     x1, x20
+        mov     x2, x24
+        mov     x3, x22
+        mov     x4, #SYS_pread64
+        bl      io_full
+        tbnz    x0, #63, 3f
+        add     x20, x20, x0
+        add     x22, x22, x0
+        sub     x21, x21, x0
+        cmp     x0, x24
+        b.ne    2f
+        cbnz    x21, 1b
+2:      sub     x0, x20, x23
+3:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void no_ahead(int fd x0): with --io the kernel reads what is asked for and
+// nothing ahead of it, where a file is read through the page cache. Leaf.
+no_ahead:
+        ADR_L   x9, g_io
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        mov     x1, #0
+        mov     x2, #0
+        mov     x3, #FADV_RANDOM
+        SYSCALL SYS_fadvise64
+1:      ret
+
 // void *map_anon(uint64 n x0): zeroed pages, or the end
 map_anon:
         stp     x29, x30, [sp, #-16]!
@@ -442,11 +620,12 @@ load_recipe:
         ADR_L   x9, g_rec
         str     x22, [x9]
         mov     x0, x20
+        bl      no_ahead
+        mov     x0, x20
         mov     x1, x22
         mov     x2, x21
         mov     x3, #0
-        mov     x4, #SYS_pread64
-        bl      io_full
+        bl      read_disk
         cmp     x0, x21
         b.ne    8f
         mov     x0, x20
@@ -640,6 +819,7 @@ pack:
         stp     x27, x28, [sp, #80]
         bl      asked
         mov     w22, w0
+        bl      room
         // a pipe of 1 MiB lets the sender go on while a piece is written
         mov     x0, #0
         mov     x1, #F_SETPIPE_SZ
@@ -816,6 +996,158 @@ repack_rows:
         b.hi    repack_q5k_4x4
         b       repack_q4k_4x4
 
+// void room(void): every file system has room for the files that go there and
+// for --leave bytes more, or the program ends, before any of them is made or
+// emptied. Room is what is free for ordinary users (f_bavail) and what the files
+// that are there already take: root could fill more, and leave the system none.
+// (Not counted: the few blocks for each GB in which the file system notes where
+// a file lies.)
+//   sp + 64, [file] of 32 bytes: the device, bytes that emptying the file gives
+//   back, bytes free for users, bytes to write
+room:
+        stp     x29, x30, [sp, #-160]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, #0                         // the file
+        add     x20, sp, #64
+1:      stp     xzr, xzr, [x20]
+        stp     xzr, xzr, [x20, #16]
+        ADR_L   x9, g_path
+        ldr     x21, [x9, x19, lsl #3]
+        cbz     x21, 5f                         // nobody asked for it
+        mov     x0, x21
+        mov     x1, x20
+        bl      look
+        cbz     x0, 4f
+        cmn     x0, #ENOENT
+        b.ne    8f
+        mov     x0, #AT_FDCWD
+        mov     x1, x21
+        mov     x2, x20
+        mov     x3, #8
+        SYSCALL SYS_readlinkat
+        cmn     x0, #ENOENT
+        b.ne    9f                              // a link to nowhere: on which disk?
+        ADR_L   x22, n_here                     // not there: its directory
+        mov     x23, #0
+        mov     x9, x21
+2:      ldrb    w10, [x9], #1
+        cmp     w10, #'/'
+        csel    x23, x9, x23, eq                // behind the last /
+        cbnz    w10, 2b
+        cbz     x23, 3f
+        mov     x22, x21
+        ldrb    w24, [x23]
+        strb    wzr, [x23]                      // (the path ends there meanwhile)
+3:      mov     x0, x22
+        mov     x1, x20
+        bl      look
+        cbz     x23, 31f
+        strb    w24, [x23]
+31:     cbnz    x0, 8f
+4:      ADR_L   x9, g_rec
+        ldr     x9, [x9]
+        add     x9, x9, x19, lsl #3
+        ldr     x9, [x9, #XR_SIZES]
+        ldr     x10, [x20, #24]                 // in blocks of the file system
+        add     x9, x9, x10
+        sub     x9, x9, #1
+        udiv    x9, x9, x10
+        mul     x9, x9, x10
+        str     x9, [x20, #24]
+5:      add     x20, x20, #32
+        add     x19, x19, #1
+        cmp     x19, #3
+        b.lo    1b
+        ADR_L   x9, g_leave
+        ldr     x5, [x9]
+        mov     x19, #0
+        add     x20, sp, #64
+6:      ADR_L   x9, g_path
+        ldr     x1, [x9, x19, lsl #3]
+        cbz     x1, 7f
+        ldr     x9, [x20]                       // all files of its file system
+        ldr     x3, [x20, #16]
+        mov     x2, #0
+        mov     x4, #0
+        add     x10, sp, #64
+        mov     x11, #3
+61:     ldp     x12, x13, [x10]
+        ldr     x14, [x10, #24]
+        add     x10, x10, #32
+        cmp     x12, x9
+        csel    x13, x13, xzr, eq
+        csel    x14, x14, xzr, eq
+        add     x4, x4, x13                     // given back
+        add     x2, x2, x14                     // to write
+        subs    x11, x11, #1
+        b.ne    61b
+        add     x9, x3, x4
+        subs    x9, x9, x2
+        ccmp    x9, x5, #0, hs                  // (hs: they fit)
+        b.lo    10f
+7:      add     x20, x20, #32
+        add     x19, x19, #1
+        cmp     x19, #3
+        b.lo    6b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #160
+        ret
+8:      neg     x2, x0
+        mov     x1, x21
+        ADR_L   x0, m_create
+        b       die
+9:      mov     x1, x21
+        ADR_L   x0, m_link
+        b       die
+10:     ADR_L   x0, m_space
+        b       die
+
+// int64 look(const char *path x0, uint64 *out x1) -> 0, or -errno. out: the
+// device of a file or directory, bytes that emptying it gives back (a file's),
+// bytes that its file system has free for users, the size of a block. Where the
+// users have none left and root still has, it gives them back less than it takes,
+// by how much is not told: nothing then.
+look:
+        stp     x29, x30, [sp, #-(32 + STAT_SIZE)]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x0
+        mov     x20, x1
+        mov     x0, #AT_FDCWD
+        mov     x1, x19
+        add     x2, sp, #32
+        mov     x3, #0
+        SYSCALL SYS_newfstatat
+        cbnz    x0, 3f
+        ldr     x9, [sp, #(32 + ST_DEV)]
+        ldr     w10, [sp, #(32 + ST_MODE)]
+        ldr     x11, [sp, #(32 + ST_BLOCKS)]
+        lsr     w10, w10, #12
+        cmp     w10, #8                         // S_IFREG
+        csel    x11, x11, xzr, eq
+        lsl     x11, x11, #9
+        stp     x9, x11, [x20]
+        mov     x0, x19
+        add     x1, sp, #32
+        SYSCALL SYS_statfs
+        cbnz    x0, 3f
+        ldp     x11, x9, [sp, #(32 + SF_BFREE)] // (SF_BAVAIL)
+        ldr     x10, [sp, #(32 + SF_FRSIZE)]
+        cbnz    x9, 1f
+        cbz     x11, 1f
+        str     xzr, [x20, #8]
+1:      mul     x9, x9, x10
+        ldr     x11, [sp, #(32 + SF_BLOCKS)]
+        cbnz    x11, 2f
+        mov     x9, #(1 << 62)                  // it does not say (a tmpfs without
+2:      stp     x9, x10, [x20, #16]             // a limit)
+3:      ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #(32 + STAT_SIZE)
+        ret
+
 // void open_out(uint64 file x0): created (or emptied) and given all of its
 // room at once: a disk that is too small says so here, and the experts lie in
 // long runs of blocks although they come in another order. The stores are
@@ -882,35 +1214,58 @@ open_out:
         ldp     x29, x30, [sp], #64
         ret
 
-// void put(uint64 file x0, const void *data x1, uint64 n x2, uint64 off x3)
+// void put(uint64 file x0, const void *data x1, uint64 n x2, uint64 off x3): by
+// --io; x23 the data, x24 bytes of the request
 put:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
         mov     x19, x0
-        mov     x20, x2
+        mov     x20, x2                         // left
         mov     x21, x3
+        mov     x23, x1
         ADR_L   x9, g_fd
         ldr     x22, [x9, x19, lsl #3]
+1:      mov     x0, x21
+        mov     x1, x20
+        bl      request
+        mov     x24, x0
         mov     x0, x22
+        mov     x1, x23
+        mov     x2, x24
+        mov     x3, x21
         mov     x4, #SYS_pwrite64
         bl      io_full
-        cmp     x0, x20
-        b.ne    2f
+        cmp     x0, x24
+        b.ne    4f
         ADR_L   x9, g_direct
         ldr     x9, [x9, x19, lsl #3]
-        cbnz    x9, 1f
+        cbnz    x9, 3f
         mov     x0, x22                         // to the disk from now on, not
         mov     x1, x21                         // in one go at the end
-        mov     x2, x20
+        mov     x2, x24
+        ADR_L   x9, g_io
+        ldr     x9, [x9]
+        cbnz    x9, 2f
         mov     x3, #SYNC_RANGE_WRITE
         SYSCALL SYS_sync_file_range
-1:      ldp     x21, x22, [sp, #32]
+        b       3f
+2:      mov     x3, #SYNC_RANGE_DONE            // (an error that it tells is not
+        SYSCALL SYS_sync_file_range             // told by fsync again)
+        cbnz    x0, 5f
+3:      add     x21, x21, x24
+        add     x23, x23, x24
+        subs    x20, x20, x24
+        b.ne    1b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
-2:      cmp     x0, #0
-        csneg   x3, xzr, x0, ge
+4:      cmp     x0, #0
+        csel    x0, xzr, x0, ge                 // (0: only a part of it)
+5:      neg     x3, x0
         mov     x2, x21
         ADR_L   x9, g_path
         ldr     x1, [x9, x19, lsl #3]
@@ -1067,6 +1422,8 @@ verify_file:
         mov     x2, #0
         mov     x3, #FADV_DONTNEED
         SYSCALL SYS_fadvise64
+        mov     x0, x21
+        bl      no_ahead
         mov     x1, x20
         ADR_L   x0, m_cached
         bl      say
@@ -1149,8 +1506,7 @@ window:
         mov     x0, x19
         mov     x2, x23
         sub     x3, x20, x22
-        mov     x4, #SYS_pread64
-        bl      io_full
+        bl      read_disk
         tbnz    x0, #63, 2f
         add     x9, x22, x21
         cmp     x0, x9
@@ -1520,10 +1876,15 @@ verify_store:
 
         .section .rodata
 m_usage:
-        .ascii  "usage: xspack --recipe FILE [--dense FILE] [--xs0 FILE] [--xs1 FILE] < stream\n"
+        .ascii  "usage: xspack --recipe FILE [--dense FILE] [--xs0 FILE] [--xs1 FILE]\n"
+        .ascii  "              [--io KIB] [--leave BYTES] < stream\n"
         .ascii  "         writes these files from the stream of scripts/xs_send.py\n"
         .ascii  "       xspack --verify [--recipe FILE] [--dense FILE] [--xs0 FILE] [--xs1 FILE]\n"
-        .asciz  "         reads them back from the disk (--dense needs the recipe)\n"
+        .ascii  "              [--io KIB] [--rate MB/S]\n"
+        .ascii  "         reads them back from the disk (--dense needs the recipe)\n"
+        .ascii  "  --io     no larger request to the disk, one at a time (a multiple of 4 up to 4096)\n"
+        .ascii  "  --rate   read no faster (0: no limit)\n"
+        .asciz  "  --leave  this much stays free for users, or nothing is written\n"
 m_gu:   .asciz  "gate/up"
 m_down: .asciz  "down"
 m_expert: .asciz "[xspack] layer %u, expert %u, %s: "
@@ -1536,6 +1897,9 @@ m_mem:  .asciz  "[xspack] error: no memory\n"
 m_open: .asciz  "[xspack] error: cannot open %s: errno %u\n"
 m_create: .asciz "[xspack] error: cannot create %s: errno %u\n"
 m_room: .asciz  "[xspack] error: %s: no room for %u bytes: errno %u\n"
+m_space: .ascii "[xspack] error: %s: no room on its file system: %u bytes to write, "
+        .asciz  "%u free for users, %u more when the old files are emptied, %u to be left (--leave)\n"
+m_link: .asciz  "[xspack] error: %s: a link to a file that is not there\n"
 m_write: .asciz "[xspack] error: %s: cannot write at %u: errno %u\n"
 m_sync: .asciz  "[xspack] error: %s: the disk did not take it: errno %u\n"
 m_recipe: .asciz "[xspack] error: %s: not a recipe of scripts/xs_plan.py, or damaged\n"
@@ -1569,10 +1933,21 @@ o_dense: .asciz "--dense"
 o_xs0:  .asciz  "--xs0"
 o_xs1:  .asciz  "--xs1"
 o_verify: .asciz "--verify"
+o_io:   .asciz  "--io"
+o_rate: .asciz  "--rate"
+o_leave: .asciz "--leave"
+n_here: .asciz  "."
         .balign 8
 options:
-        .quad   o_recipe, g_recipe, o_dense, g_path, o_xs0, g_path + 8, o_xs1, g_path + 16
-        .quad   o_verify, g_verify, 0, 0
+        .quad   o_recipe, g_recipe, STRING
+        .quad   o_dense, g_path, STRING
+        .quad   o_xs0, g_path + 8, STRING
+        .quad   o_xs1, g_path + 16, STRING
+        .quad   o_verify, g_verify, FLAG
+        .quad   o_io, g_io, 1024
+        .quad   o_rate, g_rate, 1000000
+        .quad   o_leave, g_leave, 1
+        .quad   0
 file_names: .quad n_dense, n_xs0, n_xs1
 
         .bss
@@ -1586,5 +1961,9 @@ g_win:  .skip   16                              // window's buffer and its size
 g_recipe: .skip 8                               // its path
 g_rec:  .skip   8                               // the recipe, or 0
 g_verify: .skip 8
+g_io:   .skip   8                               // bytes of a request at most, or 0
+g_rate: .skip   8                               // bytes a second, or 0
+g_due:  .skip   8                               // when it lets the next ones be read, or 0
+g_leave: .skip  8
 g_t0:   .skip   8
 g_next: .skip   8

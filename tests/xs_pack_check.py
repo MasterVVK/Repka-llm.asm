@@ -7,9 +7,14 @@ aarch64/xspack.s (the files), against docs/DESIGN.ru.md.
   AS=.. LD=.. sh aarch64/build_xspack.sh
   QEMU=qemu-aarch64-static python3 tests/xs_pack_check.py [--work DIR]
       a small model made here (random weights, all three types of experts), in
-      a minute or more by the disk: the files, an overlay, the rules of a
-      placement, and what must be refused: a stream with a wrong byte, one that
-      ends early or late, one of another recipe, damaged files
+      a minute or more by the disk. --only files: the files, an overlay, the
+      rules of a placement, and what must be refused: a stream with a wrong
+      byte, one that ends early or late, one of another recipe, damaged files.
+      --only disk: how the disk is treated: the size of a request and the pace
+      (--io, --rate) by QEMU's list of the system calls; several files read
+      back in one go, every byte of the dense file; the room that is left
+      (--leave), to the block on file systems made for it (unshare); a disk
+      that fails (strace)
   ... --model FILE.asmbin [--split parts] [--overlay FILE.ovl] [--keep PREFIX]
       the same way with a real file, which needs room for it once more; --keep
       leaves PREFIX.dense.asmbin, .xs0 and .xs1
@@ -29,10 +34,13 @@ of the rows it came from.
 """
 
 import argparse
+import collections
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -539,7 +547,6 @@ def small(work):
         ok(s.returncode == 1 and why in s.stderr.decode(), f"xs_send.py: {why}")
     # a disk that is too small (a limit on the size of a file stands for it)
     import resource
-    import signal
 
     def limit():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -678,6 +685,304 @@ def small(work):
     plan(model, p("v.xsr"), "--overlay", p("s.ovl"), status=1, says="changes layer 2 experts' gate/up")
 
 
+# ---------------------------------------------------------------------------
+# how the disk is treated: --io, --rate, --leave
+# ---------------------------------------------------------------------------
+
+NAMES = (".dense.asmbin", ".xs0", ".xs1")
+Call = collections.namedtuple("Call", "name path direct n off flags at")
+ARGUMENTS = {"pread64": (2, 3, 3), "pwrite64": (2, 3, 3), "sync_file_range": (2, 1, 3), "fadvise64": (2, 1, 3)}
+
+
+def traced(args, data=None, stop=None):
+    """xspack under QEMU's -strace -> its calls to do with files; at: what the
+    clock said, in ns, when it was last asked. stop: (requests, seconds), after
+    so many reads the program is held up for so long."""
+    with tempfile.TemporaryFile() as out:
+        x = subprocess.Popen([XSPACK[0], "-strace", *XSPACK[1:], *map(str, args)], stderr=out,
+                             stdin=subprocess.DEVNULL if data is None else subprocess.PIPE)
+        if stop:
+            while x.poll() is None and os.pread(out.fileno(), 1 << 24, 0).count(b"pread64(") < stop[0]:
+                time.sleep(0.01)
+            x.send_signal(signal.SIGSTOP)
+            time.sleep(stop[1])
+            x.send_signal(signal.SIGCONT)
+        x.communicate(data)
+        out.seek(0)
+        text = out.read().decode(errors="replace")
+    ok(x.returncode == 0, f"xspack {args}: status {x.returncode}: {text[-2000:]}")
+    calls, fds, at = [], {}, 0
+    for m in re.finditer(r"^\d+ (\w+)\((.*?)\) = (-?\d+)\b(.*)", text, re.M):
+        name, inside, result = m[1], m[2].split(","), int(m[3])
+        if name == "clock_gettime":
+            at = sum(int(x) * k for x, k in zip(re.findall(r"tv_n?sec = (\d+)", m[4]), (10 ** 9, 1)))
+        elif name == "openat" and result >= 0:
+            fds[result] = inside[1].strip('"'), "O_DIRECT" in inside[2]
+        elif name in ARGUMENTS:
+            calls.append(Call(name, *fds[int(inside[0])], *(int(inside[i]) for i in ARGUMENTS[name]), at))
+    ok(at and calls, "a list of the calls that this test can read")
+    return calls
+
+
+def once(runs, end):
+    """each byte before end is in one of the [(offset, bytes)]"""
+    at = 0
+    for off, n in sorted(runs):
+        if off != at:
+            return False
+        at += n
+    return at == end
+
+
+def of_recipe(path, f):
+    """[(offset, bytes)] in file f of the pieces and of the ready-made bytes"""
+    r = open(path, "rb").read()
+    t = np.frombuffer(r, xs_plan.PIECE, u32(r, 64), u64(r, 80))
+    t = t[t["to"] >> f & 1 == 1]
+    b = [struct.unpack_from("<IIQQ", r, u64(r, 88) + 32 * i) for i in range(u32(r, 72))]
+    return [(int(o), int(n)) for o, n in zip(t["dst"][:, f], t["bytes"])], [(o, n) for g, _, o, n in b if g == f]
+
+
+def gentle(work):
+    p = lambda name: os.path.join(work, name)
+    model, recipe = p("small.asmbin"), p("g.xsr")
+    small_model(model, [(4, 2), (4, 3), (4, 3), (4, 2)], 1)
+    plan(model, recipe, "--split", "parts", "--write", p("g"))          # NumPy's own files
+    want = {f: open(p("g" + f), "rb").read() for f in NAMES}
+    whole = stream(recipe, model)
+    shm = tempfile.mkdtemp(dir="/dev/shm") if os.path.isdir("/dev/shm") else tempfile.mkdtemp(dir=work)
+    try:
+        if len(XSPACK) > 1:
+            requests(recipe, whole, want, work, shm)
+            pace(recipe, os.path.join(work, "w"))
+        else:
+            print("  not checked: the requests and their pace (QEMU's -strace shows them)")
+    finally:
+        shutil.rmtree(shm)
+    numbers = lambda *a, mode: run([*XSPACK, *mode, "--recipe", recipe, *files(p("x"), ["xs1"]), *a], 2, "usage", b"")
+    for a in (["--io", x] for x in ("0", "3", "6", "4100", "5000", "-4", "4k", "", "18014398509481988")):
+        numbers(*a, mode=[])
+        numbers(*a, mode=["--verify"])
+    for a in (["--io"], ["--leave"], ["--leave", "-1"], ["--leave", "1G"], ["--leave", str(1 << 64)], ["--rate", "5"]):
+        numbers(*a, mode=[])
+    for a in (["--rate"], ["--rate", "1.5"], ["--rate", "-1"], ["--rate", "18446744073710"], ["--leave", "5"]):
+        numbers(*a, mode=["--verify"])
+
+    # several files in one go, each of them to its end
+    pack(recipe, files(p("w")), whole)
+    said = lambda f, good: f"w{f}: " + ("DAMAGED, 1 parts" if not good else "")
+    how = ["--verify", "--recipe", recipe, "--io", "1024", "--rate", "100"]
+    for which in (["dense", "xs1"], ["dense", "xs0", "xs1"]):
+        mine = [f for f in NAMES if f.split(".")[1] in which]
+        for bad in [()] + [(f,) for f in mine] + [tuple(mine)]:
+            for f in mine:
+                open(p("w" + f), "wb").write(flipped(want[f], len(want[f]) * 2 // 3) if f in bad else want[f])
+            text = run([*XSPACK, *how, *files(p("w"), which)], status=1 if bad else 0)
+            for f in mine:
+                ok(said(f, f not in bad) in text, f"{f} of {which} with {bad} damaged: {text}")
+            ok(text.count("every CRC-32 right") == len(mine) - len(bad), f"{which}, {bad} damaged: {text}")
+    # the recipe has a CRC-32 for each byte of the dense file
+    pieces, blobs = of_recipe(recipe, 0)
+    ok(once(pieces + blobs, len(want[".dense.asmbin"])), "pieces and tables are all of the dense file")
+    for off, n in pieces + blobs:
+        for at in {off, off + n - 1}:
+            open(p("d.dense.asmbin"), "wb").write(flipped(want[".dense.asmbin"], at))
+            run([*XSPACK, "--verify", "--recipe", recipe, *files(p("d"), ["dense"])], 1, "DAMAGED, 1 parts")
+    print(f"  dense: a wrong byte at either end of its {len(pieces)} pieces and {len(blobs)} tables is found")
+
+    # the room on this disk: what is kept for root is none
+    def refused(says, *a, which=("dense", "xs1"), left=()):
+        pack(recipe, [*files(p("x"), which), *a], whole, status=1, says=says)
+        there = [f for f in os.listdir(work) if f.startswith("x.")]
+        ok(there == list(left), f"files made or left: {there}")
+
+    v = os.statvfs(work)
+    users, root = v.f_bavail * v.f_frsize, v.f_bfree * v.f_frsize
+    refused(f"no room on its file system: {blocks(want, 0, 2) * PAGE} bytes to write", "--leave", 2 * root)
+    if root - users > 1 << 32:
+        refused("no room on its file system", "--leave", (users + root) // 2)
+        print(f"  --leave: {(root - users) / 1e9:.0f} GB of this disk are root's alone and do not count")
+    else:
+        print("  not checked: --leave where a part of the disk is root's alone")
+    two = files(p("x"), ["dense", "xs1"])
+    pack(recipe, [*two, "--leave", users // 2], whole)
+    ok(all(open(p("x" + f), "rb").read() == want[f] for f in (NAMES[0], NAMES[2])), "the files with --leave")
+    for name in two[1::2]:
+        os.remove(name)
+
+    def told(what):                     # strace answers in the kernel's place
+        return ["strace", "-f", "-o", os.devnull, "-e", "inject=" + what]
+
+    def told_room(free, users):         # another struct statfs: so many blocks for root, for users
+        st = struct.pack("<15q", 0xef53, PAGE, 1 << 24, free, users, 1 << 20, 1 << 19, 0, 255, PAGE, *[0] * 5)
+        return told(f"statfs:poke_exit=@arg2={st.hex()}")
+
+    if shutil.which("strace") and not subprocess.run([*told_room(1, 1), "true"], stderr=subprocess.DEVNULL).returncode:
+        n = blocks(want, 0, 2)
+        no = "no room on its file system"
+        for free, users, says in ((9 * n, n - 1, no), (9 * n, n, None),             # makes the files
+                                  (9 * n, 0, no), (1, 0, no), (0, 0, None), (9 * n, 1, None)):
+            run([*told_room(free, users), *XSPACK, "--recipe", recipe, *two], 1 if says else 0, says, whole)
+            ok(all(os.path.exists(x) for x in two[1::2]) == (says is None or users == 0), "files made or left")
+        print("  room: what root has left does not count, nor what the old files would give back to it")
+        # a disk that fails: the request or fsync tells it, and no header goes in
+        run([*told("pread64:error=EIO:when=40"), *XSPACK, "--verify", "--recipe", recipe, *two, "--io", "64"], 1,
+            "errno 5")
+        for call in ("pwrite64:error=EIO:when=3", "sync_file_range:error=EIO:when=3", "fsync:error=EIO:when=1"):
+            run([*told(call), *XSPACK, "--recipe", recipe, *two, "--io", "1024"], 1, "errno 5", whole)
+            ok(not any(open(two[1], "rb").read(8)), f"{call}: no header")
+        for name in two[1::2]:
+            os.remove(name)
+        print("  a disk that fails at a read, a write, a wait for one or at the end: told, and no header")
+    else:
+        print("  not checked: a file system that has room for root alone, a disk that fails (strace 5.11)")
+
+    # names: a link, a directory that is not there, no directory at all
+    os.symlink("nowhere", p("x.xs1"))
+    refused("a link to a file that is not there", which=["dense", "xs1"], left=["x.xs1"])
+    ok(not os.path.exists(p("nowhere")), "nothing made behind the link")
+    open(p("nowhere"), "wb").close()
+    pack(recipe, files(p("x"), ["xs1"]), whole)
+    ok(open(p("nowhere"), "rb").read() == want[".xs1"] and os.path.islink(p("x.xs1")), "through a link to a file")
+    os.remove(p("x.xs1"))
+    pack(recipe, files(p("no/x"), ["xs1"]), whole, status=1, says="no/x.xs1: errno 2")
+    pack(os.path.abspath(recipe), files("x", ["xs1"]), whole, cwd=work)
+    ok(open(p("x.xs1"), "rb").read() == want[".xs1"], "a name without a directory")
+
+    # file systems of a few blocks more or less
+    open(p("g.stream"), "wb").write(whole)
+    os.mkdir(p("a"))
+    alone = ["unshare", "-Urm"]
+    if shutil.which("unshare") and not subprocess.run([*alone, "mount", "-t", "tmpfs", "none", p("a")],
+                                                      stderr=subprocess.DEVNULL).returncode:
+        text = run([*alone, sys.executable, os.path.abspath(__file__), "--room", os.path.abspath(work)], says="PASS")
+        for _ in range(int(text.split("PASS: ")[1].split()[0])):
+            ok(True, "")
+        print("  room: right to the block, on one file system and on two")
+    else:
+        print("  not checked: file systems that the files just fit in (unshare -Urm)")
+
+
+def requests(recipe, whole, want, disk, shm):
+    """the sizes of the requests to the disk, and what is waited for"""
+    largest = max(n for i in range(3) for _, n in of_recipe(recipe, i)[0])
+    for place, kib in ((disk, 0), (disk, 64), (disk, 1000), (shm, 0), (shm, 4), (shm, 12), (shm, 4096)):
+        limit = ["--io", kib] if kib else []
+        prefix = os.path.join(place, "w")
+        for step in ("write", "read"):
+            args = ["--recipe", recipe, *files(prefix), *limit]
+            calls = traced(args, whole) if step == "write" else traced(["--verify", *args])
+            name = "pwrite64" if step == "write" else "pread64"
+            here = f"--io {kib}, {step} in {place}"
+            moved = [c for c in calls if c.name in ("pread64", "pwrite64")]
+            if kib:                     # no larger, and in no more pages than that
+                io = kib << 10
+                ok(all(c.n <= io and c.off // io == (c.off + c.n - 1) // io for c in moved), f"{here}: requests")
+                ok(max(c.n for c in moved if c.name == name) >= min(io, largest), f"{here}: no smaller than need be")
+            for i, f in enumerate(NAMES):
+                mine = [(c.off, c.n) for c in moved if c.path == prefix + f]
+                pieces, blobs = of_recipe(recipe, i)
+                ok(max(n for _, n in blobs) > (12 << 10) * (i > 0), "a table that a small --io cuts")
+                if step == "read":
+                    pages = {k for off, n in mine for k in range(off // PAGE, (off + n) // PAGE)}
+                    ok(pages == set(range(-(-len(want[f]) // PAGE))), f"{here}: all of {f}")
+                    continue
+                ok(open(prefix + f, "rb").read() == want[f], f"{here}: {f}")
+                ok(once(mine, len(want[f])), f"{here}: {f}, each byte once")
+                ok(kib or sorted(mine) == sorted(pieces + blobs), f"{here}: {f}, whole pieces")
+                ok(mine[-1][0] == 0 and all(off for off, _ in mine[:-1]), f"{here}: {f}, its header last")
+            # through the page cache: on the disk before the next request; read without what lies ahead
+            for c, d in zip(calls, calls[1:] + [None]):
+                if c.name == "pwrite64" and not c.direct:
+                    ok(d == c._replace(name="sync_file_range", flags=7 if kib else 2), f"{here}: {c}, then {d}")
+            cached = {c.path for c in moved if not c.direct and c.name == "pread64"}
+            ok(recipe in cached and all(any(c.name == "fadvise64" and c.path == x and c.flags == 1 for c in calls)
+                                        == bool(kib) for x in cached), f"{here}: nothing read ahead")
+        n = sum(c.name == name for c in calls)
+        print(f"  {here.split(',')[0] if kib else 'no --io'}, {'disk' if place == disk else 'tmpfs'}: "
+              f"{n} requests to read the files back, {max(c.n for c in moved):,d} bytes at most")
+
+
+def pace(recipe, prefix):
+    """--rate by the program's own clock, just before each request"""
+    for rate, limit, stop in ((8, ["--io", "128"], None), (20, [], None), (8, ["--io", "128"], (20, 1.2))):
+        calls = traced(["--verify", "--recipe", recipe, *files(prefix), "--rate", rate, *limit], stop=stop)
+        calls = [c for c in calls if c.name == "pread64"]
+        t, n = np.array([[c.at, c.n] for c in calls]).T
+        due = (np.cumsum(n) - n) * 1000 // rate                         # ns from the first request on
+        late = t - t[0] - due
+        ok((late >= 0).all(), f"--rate {rate}: {-late.min() / 1e9} s too early")
+        burst = int((np.maximum.accumulate(late) - late).max())
+        ok(burst <= 250000000 + 1, f"--rate {rate}: {burst / 1e9} s of a delay are made up for")
+        took, least = (t[-1] - t[0]) / 1e9, due[-1] / 1e9
+        if stop:
+            ok(np.diff(t).max() > (stop[1] - 0.1) * 1e9, "it was held up")
+            ok(took > least + stop[1] - 0.35, "the time is not won back")
+        else:
+            ok(took < 1.5 * least + 3, f"--rate {rate}: {took:.2f} s, {least:.2f} would do")
+        print(f"  --rate {rate}{f', held up for {stop[1]} s' if stop else ''}: {n.sum():,d} bytes in {took:.3f} s, "
+              f"{least:.3f} at least; {burst / 1e9:.3f} s made up for")
+
+
+def blocks(want, *which):
+    return sum(-(-len(want[NAMES[i]]) // PAGE) for i in which)
+
+
+def room(work):
+    """--leave on file systems of an exact size: run by gentle in a mount
+    namespace of its own"""
+    p = lambda name: os.path.join(work, name)
+    want = {f: open(p("g" + f), "rb").read() for f in NAMES}
+    whole = open(p("g.stream"), "rb").read()
+    os.makedirs(p("b"), exist_ok=True)
+
+    def fresh(**size):                  # blocks
+        for d, n in size.items():
+            subprocess.run(["umount", p(d)], stderr=subprocess.DEVNULL)
+            subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={4 * n}k", "none", p(d)], check=True)
+            ok(os.statvfs(p(d)).f_bavail == n and not os.listdir(p(d)), "a file system of this size")
+
+    def fits(leave, dense, xs1, says=None):
+        """dense and xs1: the directories"""
+        before = {d: {f: open(os.path.join(p(d), f), "rb").read() for f in os.listdir(p(d))} for d in {dense, xs1}}
+        pack(p("g.xsr"), ["--dense", p(dense + "/f.dense"), "--xs1", p(xs1 + "/f.xs1"), "--leave", str(leave)], whole,
+             status=1 if says else 0, says=says)
+        if says:
+            for d, was in before.items():
+                ok(was == {f: open(os.path.join(p(d), f), "rb").read() for f in os.listdir(p(d))}, f"{d} as it was")
+        else:
+            ok(open(p(dense + "/f.dense"), "rb").read() == want[NAMES[0]]
+               and open(p(xs1 + "/f.xs1"), "rb").read() == want[NAMES[2]], "the files")
+            ok(os.statvfs(p(dense)).f_bavail * PAGE >= leave, "what is left")
+
+    d, x = blocks(want, 0), blocks(want, 2)
+    ok(d != x, "files of two sizes")
+    no = "no room on its file system"
+    fresh(a=d + x + 5)
+    fits(5 * PAGE + 1, "a", "a", f"{no}: {(d + x) * PAGE} bytes to write, {(d + x + 5) * PAGE} free for users, 0 ")
+    fits(5 * PAGE, "a", "a")
+    ok(os.statvfs(p("a")).f_bavail == 5, "it is full but for --leave")
+    fits(5 * PAGE, "a", "a")            # in place of the files that are there
+    fits(5 * PAGE + 1, "a", "a", f"{5 * PAGE} free for users, {(d + x) * PAGE} more when the old files are emptied")
+    fresh(a=d + x)
+    fits(0, "a", "a")
+    fresh(a=d + x - 1)
+    fits(0, "a", "a", no)
+    # each on its own: what one has to spare is no help for the other
+    fresh(a=d + 1, b=x + 1)
+    fits(PAGE, "a", "b")
+    fresh(a=d + 1, b=x)
+    fits(PAGE, "a", "b", f"b/f.xs1: {no}: {x * PAGE} bytes to write")
+    fresh(a=d - 1, b=x + 1000)
+    fits(0, "a", "b", f"a/f.dense: {no}: {d * PAGE} bytes to write")
+    # a tmpfs without a limit does not say what is free
+    fresh(a=d)
+    subprocess.run(["umount", p("a")], check=True)
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=0", "none", p("a")], check=True)
+    ok(os.statvfs(p("a")).f_blocks == 0, "no number of blocks")
+    fits(0, "a", "a")
+
+
 def piped(recipe, model, args, extra=(), cut=None, flip=None, only=None):
     """xs_send.py | xspack, with a byte of the stream changed or its end cut off
     on the way -> xspack's status and what it said"""
@@ -786,14 +1091,22 @@ def main():
     ap.add_argument("--compare", metavar="PREFIX", help="with --model: check files that are there already")
     ap.add_argument("--sample", action="store_true", help="with --model: one expert of every layer")
     ap.add_argument("--budget", default="0", help="seconds for the CRCs of --model (xs_plan.py --budget)")
+    ap.add_argument("--only", choices=["files", "disk"], help="without --model: one half of the checks")
+    ap.add_argument("--room", metavar="DIR", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.room:
+        room(a.room)
+        print(f"PASS: {passed} checks")
+        return
     made = not os.path.isdir(a.work)
     os.makedirs(a.work, exist_ok=True)
     work = os.path.join(a.work, f"check-{os.getpid()}")
     os.mkdir(work)
     try:
         if not a.model:
-            small(work)
+            for name, part in (("files", small), ("disk", gentle)):
+                if a.only in (None, name):
+                    part(work)
         elif a.sample:
             sample(a.model, work, a.split)
         elif a.compare:
