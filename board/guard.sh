@@ -4,11 +4,13 @@
 #
 # Set by the script: OUT (its directory of results), LOG, WINDOW (s), and may be set: T_START, T_STOP, COOL_MAX (C, C, s),
 # FLOOR (MiB of MemAvailable that have to stay), DISKS (block devices whose sectors a step reports), ALSO (a function
-# that sets WHY and CODE too, called with every look).
-# Exit codes: 1 a step failed, 2 not started, 3 the kernel's log, 5 memory, 6 temperature, 7 time.
+# that sets WHY and CODE too, called with every look), WATCH (the PID of a connection, ended with the window), DROPPED
+# (what the log says of a file that is removed).
+# Exit codes: 1 a step failed, 2 not started, 3 the kernel's log, 5 memory, 6 temperature, 7 time, 129 / 130 / 143
+# stopped by HUP / INT / TERM.
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
-PID= CG= WHY= CODE=0 KT= KC=0 KNEW=
+PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH=
 
 say() { local l; l="$(date -u +%T) $*"; echo "$l" >> "$LOG"; echo "$l" 2>/dev/null; }
 quit() { say "$2"; exit "$1"; }
@@ -149,4 +151,85 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   [ -n "$WHY" ] && quit $CODE "STOP after $name: $WHY"
   [ $STEPRC -ne 0 ] && quit 1 "STOP: $name ended with rc $STEPRC"
   return 0
+}
+
+# --- the files of a window, and its end --------------------------------------------
+own() { MINE=("$@"); printf '%s\n' "$@" > "$OUT/made"; }   # FILE...: they go when the window ends, however it ends
+theirs() { MINE=(); rm -f "$OUT/made"; }                  # they are right: they stay
+drop() { # removes the window's files, only them, by their exact paths
+  local f rc=0
+  for f in "${MINE[@]}"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm -f -- "$f"
+    if [ -e "$f" ] || [ -L "$f" ]; then say "$f IS STILL THERE: remove it by hand"; rc=1; else say "$f ${DROPPED:-is not finished}: removed"; fi
+  done
+  theirs
+  return $rc
+}
+the_end() {
+  local rc=$?
+  trap '' INT TERM HUP
+  stop_step
+  drop || rc=1
+  if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
+    kill "$WATCH" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$WATCH" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL "$WATCH" 2>/dev/null; wait "$WATCH" 2>/dev/null
+  fi
+  [ -n "$KEEPER" ] && kill -KILL "$KEEPER" 2>/dev/null
+  say "window over in $SECONDS s, exit code $rc; results in $OUT"
+  exit "$rc"
+}
+traps() {
+  trap the_end EXIT
+  trap '' PIPE                          # the terminal gone: goes on to the end
+  trap 'say "stopped by INT"; exit 130' INT
+  trap 'say "stopped by TERM"; exit 143' TERM
+  trap 'say "stopped by HUP"; exit 129' HUP
+}
+keeper() { # the script killed outright (KILL): its trap does not run, so this ends the step and removes the files
+  trap '' INT TERM HUP
+  while kill -0 $$ 2>/dev/null; do sleep 1; done
+  local p g i f
+  read -r p g < "$OUT/step.pid" 2>/dev/null
+  if [ -n "$g" ] && [ -r "$g/cgroup.procs" ]; then for i in $(cat "$g/cgroup.procs"); do kill -KILL "$i" 2>/dev/null; done; fi
+  [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
+  [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+  [ -e "$OUT/made" ] || return
+  while read -r f; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm -f -- "$f"
+    if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
+  done < "$OUT/made"
+}
+
+# --- before anything is started ------------------------------------------------------
+can_start() { # PROGRAM...: root, these programs, the sensors, the kernel's log
+  local f
+  [ "$EUID" = 0 ] || [ -n "$XSW_TEST" ] || quit 2 "not root: systemd-run and dmesg need it"
+  for f in systemd-run taskset dmesg findmnt mountpoint md5sum awk sed grep tail stat "$@"; do command -v "$f" > /dev/null || quit 2 "no $f here"; done
+  [ -n "$SOCZ" ] || quit 2 "no soc-thermal sensor"
+  klog && [ -n "$KT" ] || quit 2 "dmesg cannot be read or has no time stamps"
+  say "the kernel's log is watched from [$KT] on"
+}
+as_listed() { # FILE...: their md5 is that of md5sums.txt
+  local f want have
+  [ -r md5sums.txt ] || quit 2 "no md5sums.txt"
+  for f in "$@"; do
+    want=$(awk -v f="$f" '$2 == f { print $1 }' md5sums.txt); have=$(md5sum "$f" 2>/dev/null); have=${have%% *}
+    [ -n "$want" ] && [ "$want" = "$have" ] || quit 2 "md5 of $f: ${have:-no file}, md5sums.txt has ${want:-none}: not started"
+  done
+  say "md5 of $*: as in md5sums.txt"
+}
+on_disk() { # MNT DEV: the device is mounted there, alone, by its name and by its number
+  local src d
+  src=$(findmnt -n -o SOURCE,FSTYPE --mountpoint "$1") || src="nothing"
+  if [ "${src%% *}" != "$2" ] || [ "$(wc -l <<< "$src")" != 1 ]; then quit 2 "$1 has $src mounted, not $2 alone: not started"; fi
+  d=$(mountpoint -d "$1" 2>/dev/null)
+  [ -n "$d" ] && [ "$d" = "$(rd "$SYS/class/block/${2##*/}/dev")" ] || quit 2 "$1 is on device ${d:-unknown}, $2 is $(rd "$SYS/class/block/${2##*/}/dev"): not started"
+}
+free_bytes() { local b; b=$(findmnt -n -b -o AVAIL --mountpoint "$1" 2>/dev/null); b=${b//[^0-9]/}; echo "${b:-0}"; } # MNT: free, as df says
+not_there() { # FILE...: none of these exists
+  local f
+  for f in "$@"; do if [ -e "$f" ] || [ -L "$f" ]; then quit 2 "$f exists already: not touched, not started"; fi; done
 }
