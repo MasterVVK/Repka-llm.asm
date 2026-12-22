@@ -104,6 +104,8 @@
         .equ HDR7_TSIZE,        472             // u64 size of the table file
         .equ HDR7_TTYPE,        480             // u32 20 = IQ4_NL
         .equ HDR7_QSA,          484             // u32 indexer heads, head dim, budget, block
+        .equ HDR_FLAG_XSTORE,   512             // the experts' rows are in store files (xstore.s)
+        .equ HDR_XS_ID,         504             // u64 the number those files carry too
         .equ QSA_H,             4               // the indexer's shapes the code assumes
         .equ QSA_D,             128
         .equ QSA_B,             4               // positions of a block
@@ -427,6 +429,44 @@
                                                 // trunk's, with --mtp its MTP block too
         .equ Q4_RS,             512             // floats of an r row (low rank + HC)
         .equ CTX_SIZE,          832
+
+// --- xstore.s: xs_st, the experts on disk ---
+        .equ XS_ACT,    0               // 1: the current layer's experts are in a store
+        .equ XS_ROW,    8               // its row of XS_WHERE
+        .equ XS_FLAGS,  16              // u32 [slots][2]: the gate/up, the down rows are read
+        .equ XS_ARENA,  24              // the slots
+        .equ XS_EB,     32              // bytes of an expert (a slot), then of its gate/up
+        .equ XS_GUB,    40
+        .equ XS_BASE,   48              // xs_run: the position of its job's item 0
+        .equ XS_NL,     56              // layers, 0: no store
+        .equ XS_NEXP,   64
+        .equ XS_KEYS,   72              // layers x experts; an expert's key is l * XS_NEXP + e
+        .equ XS_USED,   80              // slots ever used, then all
+        .equ XS_SLOTS,  88
+        .equ XS_WHERE,  96              // u32 [keys]: slot + 1, 0: not in memory
+        .equ XS_SC,     104             // f32 [keys]: scores, then f32 [keys]: 0 or +inf
+        .equ XS_RM,     112
+        .equ XS_PINS,   120             // u32 [keys]: the pinned ones, then their count
+        .equ XS_NPIN,   128
+        .equ XS_ORDER,  136             // u32 [keys]: by popularity
+        .equ XS_SEEN,   144             // u8 [keys]: 1: read before
+        .equ XS_KEYOF,  152             // u32 [slots]
+        .equ XS_SPIN,   160             // ticks an idle I/O thread spins
+        .equ XS_CHECK,  168
+        .equ XS_AHEAD,  176             // a prompt's experts read ahead
+        .equ XS_NOW,    184             // f32 the current pass, f32 the prompt's start
+        .equ XS_PNOW,   188
+        .equ XS_PORD,   192             // a prompt's pass: its experts in turn, their
+        .equ XS_PM,     200             // count, those that had a slot, those that got
+        .equ XS_PR,     208             // one, their pairs, the layer's first key
+        .equ XS_PQ,     216
+        .equ XS_PSTART, 224
+        .equ XS_PLIST,  232
+        .equ XS_PKEY,   240
+        .equ XS_CNT,    248             // u64 [2]: experts named, read, in generation
+        .equ XS_CNTP,   264             // the same for prompts
+        .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
+        .equ XS_STSZ,   384
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym

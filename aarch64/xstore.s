@@ -1,0 +1,1432 @@
+// ============================================================================
+// xstore.s — experts that live on disk (docs/DESIGN.ru.md)
+//
+// A model file with HDR_FLAG_XSTORE has no expert rows. They are in one or two
+// store files: each expert's repacked gate/up and down rows in one run of
+// bytes, all runs of one size. This module keeps as many experts in memory as
+// it is given (--xs-mem), in slots of that size which any expert of any layer
+// can take, and reads the others when a layer needs them.
+//
+// - The main thread alone decides. Between two jobs of the pool it names the
+//   experts of the next ones (xs_need for the tokens of a decode pass, xs_pass_*
+//   for a prompt). An expert without a slot gets one, that of the expert with
+//   the lowest score, and two read requests, gate/up first.
+// - The I/O threads, on the CPUs the pool leaves (the A55), take the requests
+//   of their disk in turn, read past the page cache straight into the slot and
+//   set the part's flag.
+// - A job runs the experts that are there first; an item whose rows are still
+//   on their way waits for the flag. The order changes no result: every output
+//   has a place of its own, and they are summed in the order of choice as
+//   without a store.
+// - A slot that a job uses or a read fills is pinned: its expert's xs_rm is
+//   +inf, which no search for the lowest score returns. The pins of a layer go
+//   when the next one names its experts, with no job running.
+// ============================================================================
+        .include "constants.s"
+
+        // the store file's header, little-endian
+        .equ XH_VER,    8                       // u32 1 (the magic at 0)
+        .equ XH_LAYERS, 16                      // u32
+        .equ XH_NEXP,   20                      // u32 experts a layer
+        .equ XH_EB,     24                      // u32 bytes of an expert
+        .equ XH_GUB,    28                      // u32 of its gate/up, down right after
+        .equ XH_TAB,    32                      // u64 offset of the table
+        .equ XH_FIRST,  40                      // u64 of the first expert
+        .equ XH_COUNT,  48                      // u64 experts in this file
+        .equ XH_SIZE,   56                      // u64 bytes of the file
+        .equ XH_ID,     64                      // u64 the model's HDR_XS_ID
+        // its table: [layers][experts] of
+        .equ XE_PLACE,  0                       // u32 place in the file + 1, 0: not here
+        .equ XE_CGU,    4                       // u32 CRC-32 of the gate/up rows
+        .equ XE_CDN,    8                       // u32 of the down rows
+        .equ XE_RANK,   12                      // u32 place by popularity
+        .equ XE_SHIFT,  4
+
+        .equ XS_DEVS,   2
+        .equ XS_RING,   4096                    // requests of a disk's ring (a power of 2)
+        .equ XS_RINGMAX, (XS_RING - 2)
+        .equ XS_MEM_DEF, 8192                   // --xs-mem's default, MiB
+        .equ XS_THR_DEF, 2                      // --xs-threads' default, a disk
+        .equ XS_THR_MAX, 8
+        .equ XS_SPIN_MS, 20                     // an idle I/O thread sleeps after this
+        .equ XS_STACK,  65536
+        .equ XS_NMAX,   512                     // experts named at once, at most
+        .equ XS_WIN,    32                      // a prompt's experts read ahead, at most
+        .equ XS_HUGE,   (2 << 20)
+        .equ MAP_HUGETLB, 0x40000
+        .equ O_DIRECT,  0x10000
+        .equ SYS_nanosleep, 101
+
+        // a request, a cache line
+        .equ XR_DST,    0
+        .equ XR_OFF,    8
+        .equ XR_FLAG,   16
+        .equ XR_LEN,    24                      // u32
+        .equ XR_CRC,    28                      // u32
+        .equ XR_CHK,    32                      // u32 1: compare the CRC-32
+        .equ XR_SHIFT,  6
+
+        // a disk; the words the threads write apart from each other
+        .equ XD_HEAD,   0                       // u64 requests made (the main thread)
+        .equ XD_FD,     8
+        .equ XD_TAB,    16                      // the file's table in memory, 0: no such disk
+        .equ XD_FIRST,  24
+        .equ XD_RINGP,  32
+        .equ XD_TAIL,   64                      // u64 requests taken (its I/O threads)
+        .equ XD_DONE,   128                     // u64 requests finished
+        .equ XD_BYTES,  136                     // u64 bytes read
+        .equ XD_KICK,   192                     // u32 changes with every request
+        .equ XD_SLEEP,  196                     // u32 threads that may sleep on it
+        .equ XD_SZ,     256
+
+        .macro  XSERR msg                       // the message, the end
+        ADR_L   x1, \msg
+        b       xs_fail
+        .endm
+        .macro  WAIT_EV
+        .ifdef NOWFE
+        yield
+        .else
+        wfe
+        .endif
+        .endm
+
+        .text
+        .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
+        .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run
+        .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_parse_cpus
+
+// void xs_open(void): for a model whose experts are in store files: the files
+// of --xs and --xs2 checked against it, memory for --xs-mem MiB of experts, the
+// I/O threads, the most popular experts read. Called once the pool runs, as the
+// I/O threads take the CPUs it leaves. Whatever does not fit ends the process
+// with a message. Does nothing for a model that holds its experts.
+xs_open:
+        stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        ADR_L   x19, xs_st
+        ADR_L   x20, g_ctx
+        mov     w9, #0
+        ldr     x10, [x20, #CTX_IS_MOE]
+        cbz     x10, 1f
+        ldr     x10, [x20, #CTX_MMAP_BASE]
+        ldr     w9, [x10, #HDR_FLAGS]
+1:      ADR_L   x10, xs_path
+        ldp     x10, x11, [x10]
+        orr     x10, x10, x11
+        tst     w9, #HDR_FLAG_XSTORE
+        b.ne    2f
+        cbz     x10, .Lxo_ret                   // an ordinary model
+        XSERR   xs_m_nouse
+2:      cbnz    x10, 3f
+        XSERR   xs_m_none
+3:      ADR_L   x9, g_mm_delta                  // (--norepack has no kernels for them)
+        ldr     x9, [x9]
+        cbnz    x9, 4f
+        XSERR   xs_m_types
+4:      ldr     x21, [x20, #CTX_N_LAYERS]
+        ldr     x22, [x20, #CTX_N_EXP]
+        ldr     x9, [x20, #CTX_MOE_TAB]         // the kernels of every layer: Q4_K or
+        mov     x10, x21                        // IQ4_XS gate/up, Q5_K down, one size
+5:      ldp     w11, w12, [x9, #MOE_TAB_TGU]
+        cmp     w11, #2
+        ccmp    w11, #3, #4, ne
+        ccmp    w12, #4, #0, eq
+        b.eq    6f
+        XSERR   xs_m_types
+6:      add     x9, x9, #MOE_TAB_SZ
+        subs    x10, x10, #1
+        b.ne    5b
+        ldr     x0, [x20, #CTX_DIM]
+        mov     w1, #2
+        bl      moe_rowbytes
+        ldr     x9, [x20, #CTX_EXP_DIM]
+        mul     x23, x0, x9
+        lsl     x23, x23, #1                    // bytes of gate/up
+        ldr     x0, [x20, #CTX_EXP_DIM]
+        mov     w1, #4
+        bl      moe_rowbytes
+        ldr     x9, [x20, #CTX_DIM]
+        madd    x24, x0, x9, x23                // of an expert
+        mov     x9, #XS_NMAX
+        tst     x23, #4095                      // reads past the page cache
+        ccmp    x22, x9, #2, eq
+        b.ls    7f
+        XSERR   xs_m_types
+7:      tst     x24, #4095
+        b.eq    8f
+        XSERR   xs_m_types
+8:      stp     x24, x23, [x19, #XS_EB]
+        str     x22, [x19, #XS_NEXP]
+        mul     x25, x21, x22                   // keys: layer x experts + expert
+        str     x25, [x19, #XS_KEYS]
+        mov     x26, #0                         // the files
+9:      ADR_L   x9, xs_path
+        ldr     x0, [x9, x26, lsl #3]
+        cbz     x0, 10f
+        mov     x1, x26
+        bl      xs_file
+10:     add     x26, x26, #1
+        cmp     x26, #XS_DEVS
+        b.lo    9b
+        ADR_L   x9, xs_dev                      // every expert in one of them
+        ldr     x10, [x9, #XD_TAB]
+        ldr     x11, [x9, #(XD_SZ + XD_TAB)]
+        mov     x12, #0
+11:     mov     w13, #0
+        mov     w14, #0
+        cbz     x10, 12f
+        ldr     w13, [x10], #(1 << XE_SHIFT)
+12:     cbz     x11, 13f
+        ldr     w14, [x11], #(1 << XE_SHIFT)
+13:     orr     w13, w13, w14
+        cbnz    w13, 14f
+        XSERR   xs_m_missing
+14:     add     x12, x12, #1
+        cmp     x12, x25
+        b.lo    11b
+        ADR_L   x9, xs_opt_mem                      // the slots
+        ldr     x9, [x9]
+        mov     x10, #XS_MEM_DEF
+        cmp     x9, #0
+        csel    x9, x10, x9, eq
+        lsl     x9, x9, #20
+        udiv    x26, x9, x24
+        cmp     x26, x25
+        csel    x26, x26, x25, lo
+        ldr     x9, [x20, #CTX_N_USED]          // at least what a decode pass names
+        mov     x10, #MOE_SMALL
+        mul     x9, x9, x10
+        add     x9, x9, #8
+        cmp     x9, x25
+        csel    x9, x9, x25, lo
+        cmp     x26, x9
+        b.hs    15f
+        XSERR   xs_m_small
+15:     str     x26, [x19, #XS_SLOTS]
+        lsr     x9, x26, #2                     // read ahead: a quarter of them
+        mov     x10, #XS_WIN
+        cmp     x9, x10
+        csel    x9, x9, x10, lo
+        str     x9, [x19, #XS_AHEAD]
+        mul     x27, x26, x24                   // their memory, on huge pages if the
+        mov     x9, #(XS_HUGE - 1)              // system has them set aside
+        add     x27, x27, x9
+        bic     x27, x27, x9
+        mov     x0, #0
+        mov     x1, x27
+        mov     x2, #PROT_RW
+        mov     x3, #MAP_PRIV_ANON
+        orr     x3, x3, #MAP_HUGETLB
+        mov     x4, #-1
+        mov     x5, #0
+        SYSCALL SYS_mmap
+        cmn     x0, #4096
+        b.ls    16f
+        add     x0, x27, #XS_HUGE
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.ls    17f
+        XSERR   xs_m_nomem
+17:     mov     x9, #(XS_HUGE - 1)
+        add     x0, x0, x9
+        bic     x28, x0, x9
+        mov     x0, x28
+        mov     x1, x27
+        mov     x2, #MADV_HUGEPAGE
+        bl      sys_madvise
+        mov     x0, x28
+16:     str     x0, [x19, #XS_ARENA]
+        // the tables: where, scores, rm, pins, order [keys] of 4 bytes, seen
+        // [keys], key of [slots], flags [slots][2]
+        add     x27, x25, #63
+        and     x27, x27, #~63                  // keys in whole lines
+        mov     x9, #21
+        mul     x0, x27, x9
+        mov     x9, #12
+        madd    x0, x26, x9, x0
+        add     x0, x0, #128
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.ls    18f
+        XSERR   xs_m_nomem
+18:     lsl     x9, x27, #2
+        str     x0, [x19, #XS_WHERE]
+        add     x0, x0, x9
+        str     x0, [x19, #XS_SC]
+        add     x0, x0, x9
+        str     x0, [x19, #XS_RM]
+        mov     x11, x0
+        add     x0, x0, x9
+        str     x0, [x19, #XS_PINS]
+        add     x0, x0, x9
+        str     x0, [x19, #XS_ORDER]
+        add     x0, x0, x9
+        str     x0, [x19, #XS_SEEN]
+        add     x0, x0, x27
+        str     x0, [x19, #XS_FLAGS]
+        add     x0, x0, x26, lsl #3
+        str     x0, [x19, #XS_KEYOF]
+        movz    w10, #0x7f80, lsl #16           // nobody has a slot: +inf
+        mov     x9, x27
+19:     str     w10, [x11], #4
+        subs    x9, x9, #1
+        b.ne    19b
+        // the I/O threads' CPUs: --xs-cpus, else all but the pool's
+        ADR_L   x9, xs_opt_cpus
+        ldr     x28, [x9]
+        cbnz    x28, 21f
+        ADR_L   x9, tp_n_threads
+        ldr     x9, [x9]
+        ADR_L   x10, tp_cpu_count
+        ldr     x10, [x10]
+        cmp     x9, x10
+        csel    x9, x9, x10, lo
+        ADR_L   x10, tp_cpu_list
+        cbz     x9, 22f
+20:     ldrb    w11, [x10], #1
+        mov     x12, #1
+        lsl     x12, x12, x11
+        orr     x28, x28, x12
+        subs    x9, x9, #1
+        b.ne    20b
+22:     mvn     x28, x28
+21:     mrs     x9, cntfrq_el0                  // how long an idle one spins
+        mov     x10, #1000
+        udiv    x9, x9, x10
+        mov     x10, #XS_SPIN_MS
+        mul     x9, x9, x10
+        str     x9, [x19, #XS_SPIN]
+        ADR_L   x9, xs_opt_thr
+        ldr     x9, [x9]
+        cmp     x9, #0
+        mov     x10, #XS_THR_DEF
+        csel    x9, x10, x9, eq
+        mov     x10, #XS_THR_MAX
+        cmp     x9, x10
+        csel    x27, x9, x10, lo
+        ADR_L   x9, xs_opt_check
+        ldr     x9, [x9]
+        str     x9, [x19, #XS_CHECK]
+        ADR_L   x20, xs_dev                     // x20 = the disk, x28 = the mask as
+23:     ldr     x9, [x20, #XD_TAB]              // the threads find them
+        cbz     x9, 25f
+        mov     x23, x27
+24:     mov     x0, #XS_STACK
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    27f
+        add     x1, x0, #XS_STACK
+        ldr     x0, =CLONE_THREAD_FLAGS
+        mov     x2, #0
+        mov     x3, #0
+        mov     x4, #0
+        SYSCALL SYS_clone
+        cbz     x0, xs_io_main
+        cmp     x0, #0
+        b.lt    27f
+        subs    x23, x23, #1
+        b.ne    24b
+25:     add     x20, x20, #XD_SZ
+        ADR_L   x9, (xs_dev + XS_DEVS * XD_SZ)
+        cmp     x20, x9
+        b.lo    23b
+        str     x21, [x19, #XS_NL]              // open
+        bl      xs_fill
+.Lxo_ret:
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+27:     XSERR   xs_m_thread
+
+// uint64 xs_parse_cpus(const char *s x0) -> x0 = the mask of a list as 0-3 or
+// 0,2, or 0 when it is none. Leaf, x1-x7.
+xs_parse_cpus:
+        mov     x7, #0                          // the mask
+1:      mov     x3, #0                          // a number
+        mov     x4, #0                          // its digits
+        mov     x5, #-1                         // the range's first
+2:      ldrb    w1, [x0], #1
+        sub     w2, w1, #'0'
+        cmp     w2, #9
+        b.hi    3f
+        mov     x6, #10
+        madd    x3, x3, x6, x2
+        cmp     x3, #63
+        b.hi    9f
+        add     x4, x4, #1
+        b       2b
+3:      cbz     x4, 9f
+        cmp     w1, #'-'
+        b.ne    4f
+        tbz     x5, #63, 9f                     // (a second one)
+        mov     x5, x3
+        mov     x3, #0
+        mov     x4, #0
+        b       2b
+4:      cmp     x5, #-1
+        csel    x5, x3, x5, eq
+        cmp     x5, x3
+        b.hi    9f
+5:      mov     x6, #1
+        lsl     x6, x6, x5
+        orr     x7, x7, x6
+        add     x5, x5, #1
+        cmp     x5, x3
+        b.ls    5b
+        cmp     w1, #','
+        b.eq    1b
+        cbnz    w1, 9f
+        mov     x0, x7
+        ret
+9:      mov     x0, #0
+        ret
+
+// noreturn xs_fail(const char *msg x1)
+xs_fail:
+        mov     x0, #2
+        bl      write_cstr
+        mov     x0, #1
+        b       sys_exit_group
+
+// void xs_file(const char *path x0, uint64 disk x1): opens a store file for
+// xs_dev[disk], checks its header against the model and reads its table
+xs_file:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x0
+        mov     x9, #XD_SZ
+        ADR_L   x20, xs_dev
+        madd    x20, x1, x9, x20
+        ADR_L   x21, xs_st
+        mov     x9, #(XS_RING << XR_SHIFT)      // the disk's ring
+        ADR_L   x10, xs_rings
+        madd    x9, x1, x9, x10
+        str     x9, [x20, #XD_RINGP]
+        mov     x2, #O_DIRECT                   // past the page cache; a file system
+1:      mov     x0, #AT_FDCWD                   // without it (tmpfs) as it can
+        mov     x1, x19
+        mov     x3, #0
+        mov     x22, x2
+        SYSCALL SYS_openat
+        cmp     x0, #0
+        b.ge    2f
+        mov     x2, #0
+        cbnz    x22, 1b
+        XSERR   xs_m_open
+2:      mov     x22, x0                         // fd
+        str     w22, [x20, #XD_FD]
+        bl      sys_fstat_size
+        mov     x23, x0
+        mov     x0, #4096
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        mov     x24, x0                         // the header
+        mov     w0, w22
+        mov     x1, x24
+        mov     x2, #4096
+        mov     x3, #0
+        bl      xs_pread
+        cbnz    x0, 9f
+        ldr     x9, [x24]
+        ADR_L   x10, xs_magic
+        ldr     x10, [x10]
+        cmp     x9, x10
+        b.ne    9f
+        ldr     w9, [x24, #XH_VER]
+        cmp     w9, #1
+        b.ne    9f
+        ADR_L   x11, g_ctx                      // the model's shape and number
+        ldr     x9, [x11, #CTX_N_LAYERS]
+        ldr     w10, [x24, #XH_LAYERS]
+        cmp     x9, x10
+        b.ne    9f
+        ldr     x9, [x21, #XS_NEXP]
+        ldr     w10, [x24, #XH_NEXP]
+        cmp     x9, x10
+        b.ne    9f
+        ldp     x9, x10, [x21, #XS_EB]
+        ldp     w12, w13, [x24, #XH_EB]
+        cmp     x9, x12
+        ccmp    x10, x13, #0, eq
+        b.ne    9f
+        ldr     x9, [x11, #CTX_MMAP_BASE]
+        ldr     x9, [x9, #HDR_XS_ID]
+        ldr     x10, [x24, #XH_ID]
+        cmp     x9, x10
+        b.ne    9f
+        ldr     x9, [x24, #XH_SIZE]             // whole, its experts inside
+        cmp     x9, x23
+        b.ne    9f
+        ldp     x10, x11, [x24, #XH_FIRST]      // first, count
+        orr     x12, x10, x23
+        tst     x12, #4095
+        b.ne    9f
+        ldr     x12, [x21, #XS_KEYS]
+        cmp     x11, x12
+        b.hi    9f
+        ldr     x13, [x21, #XS_EB]
+        madd    x12, x11, x13, x10
+        cmp     x12, x23
+        b.hi    9f
+        str     x10, [x20, #XD_FIRST]
+        ldr     x9, [x21, #XS_KEYS]             // the table
+        lsl     x9, x9, #XE_SHIFT
+        add     x9, x9, #4095
+        and     x19, x9, #~4095
+        ldr     x9, [x24, #XH_TAB]
+        tst     x9, #4095
+        b.ne    9f
+        add     x10, x9, x19
+        ldr     x11, [x24, #XH_FIRST]
+        cmp     x10, x11
+        b.hi    9f
+        mov     x0, x19
+        bl      sys_mmap_anon
+        cmn     x0, #4096
+        b.hi    8f
+        str     x0, [x20, #XD_TAB]
+        mov     x1, x0
+        mov     w0, w22
+        mov     x2, x19
+        ldr     x3, [x24, #XH_TAB]
+        bl      xs_pread
+        cbnz    x0, 9f
+        ldr     x9, [x20, #XD_TAB]              // every place inside the file
+        ldr     x10, [x21, #XS_KEYS]
+        ldr     x11, [x24, #XH_COUNT]
+3:      ldr     w12, [x9], #(1 << XE_SHIFT)
+        cmp     x12, x11
+        b.hi    9f
+        subs    x10, x10, #1
+        b.ne    3b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+8:      XSERR   xs_m_nomem
+9:      XSERR   xs_m_file
+
+// int xs_pread(int fd w0, void *buf x1, uint64 len x2, uint64 off x3) -> x0 =
+// 0, or -1: all len bytes, in as many calls as it takes. Leaf, x9-x12.
+xs_pread:
+        mov     w9, w0
+        mov     x10, x1
+        mov     x11, x2
+        mov     x12, x3
+1:      cbz     x11, 2f
+        mov     w0, w9
+        mov     x1, x10
+        mov     x2, x11
+        mov     x3, x12
+        SYSCALL SYS_pread64
+        cmn     x0, #4                          // EINTR
+        b.eq    1b
+        cmp     x0, #0
+        b.le    3f
+        add     x10, x10, x0
+        sub     x11, x11, x0
+        add     x12, x12, x0
+        b       1b
+2:      mov     x0, #0
+        ret
+3:      mov     x0, #-1
+        ret
+
+// uint32 xs_crc32(const void *p x0, uint64 len x1) -> w0 = the CRC-32 (zlib's)
+// of len bytes, a multiple of 32. Leaf, x0-x6.
+xs_crc32:
+        mov     w2, #-1
+1:      ldp     x3, x4, [x0], #16
+        ldp     x5, x6, [x0], #16
+        crc32x  w2, w2, x3
+        crc32x  w2, w2, x4
+        crc32x  w2, w2, x5
+        crc32x  w2, w2, x6
+        subs    x1, x1, #32
+        b.ne    1b
+        mvn     w0, w2
+        ret
+
+// An I/O thread, from clone() in xs_open: x20 = its disk, x28 = its CPUs.
+// Takes the disk's requests in turn; without one it waits for XD_KICK in WFE,
+// then sleeps on it.
+xs_io_main:
+        sub     sp, sp, #16
+        str     x28, [sp]
+        ADR_L   x19, xs_st
+1:      mov     x0, #0
+        mov     x1, #8
+        mov     x2, sp
+        SYSCALL SYS_sched_setaffinity
+        cmp     x0, #0
+        b.ge    2f
+        ldr     x9, [sp]                        // none of them allowed: any CPU, not
+        mov     x10, #-1                        // the main thread's, whose mask this
+        str     x10, [sp]                       // thread has
+        cmp     x9, x10
+        b.ne    1b
+2:      add     x21, x20, #XD_KICK
+        add     x22, x20, #XD_TAIL
+        add     x23, x20, #XD_DONE
+3:      ldar    w24, [x21]                      // before the look at the ring
+4:      ldar    x9, [x20]                       // XD_HEAD
+        ldr     x10, [x22]
+5:      cmp     x10, x9
+        b.hs    8f
+        add     x11, x10, #1
+        mov     x12, x10
+        casal   x12, x11, [x22]
+        cmp     x12, x10
+        mov     x10, x12
+        b.ne    5b                              // another thread took it
+        ldr     x9, [x20, #XD_RINGP]
+        and     x10, x10, #(XS_RING - 1)
+        add     x25, x9, x10, lsl #XR_SHIFT
+        ldp     x26, x3, [x25, #XR_DST]         // where to, the offset
+        ldp     w27, w28, [x25, #XR_LEN]        // bytes, their CRC-32
+        .ifdef  XS_TEST_DELAY                   // tests: a disk so many ms slower
+        str     x3, [sp, #8]
+        mov     x9, #(XS_TEST_DELAY * 1000)
+        mov     x10, #1000
+        mul     x10, x9, x10
+        stp     xzr, x10, [sp, #-16]!           // timespec
+        mov     x0, sp
+        mov     x1, #0
+        SYSCALL SYS_nanosleep
+        add     sp, sp, #16
+        ldr     x3, [sp, #8]
+        .endif
+        ldr     w0, [x20, #XD_FD]
+        mov     x1, x26
+        mov     x2, x27
+        bl      xs_pread
+        cbz     x0, 6f
+        XSERR   xs_m_read
+6:      ldr     w9, [x25, #XR_CHK]
+        cbz     w9, 7f
+        mov     x0, x26
+        mov     x1, x27
+        bl      xs_crc32
+        cmp     w0, w28
+        b.eq    7f
+        XSERR   xs_m_crc
+7:      ldr     x9, [x25, #XR_FLAG]
+        mov     w10, #1
+        stlr    w10, [x9]                       // after the rows; wakes a WFE on it
+        add     x9, x20, #XD_BYTES
+        ldadd   x27, x10, [x9]
+        mov     x10, #1
+        ldaddl  x10, x11, [x23]                 // the entry may be written again
+        b       4b
+8:      mrs     x25, cntvct_el0
+9:      ldaxr   w9, [x21]
+        cmp     w9, w24
+        b.ne    3b
+        WAIT_EV
+        mrs     x10, cntvct_el0
+        sub     x10, x10, x25
+        ldr     x11, [x19, #XS_SPIN]
+        cmp     x10, x11
+        b.lo    9b
+        add     x26, x20, #XD_SLEEP
+        mov     w10, #1
+        ldaddal w10, w11, [x26]
+        dmb     ish                             // before the kernel's look at XD_KICK
+        mov     x0, x21
+        mov     x1, #FUTEX_WAIT_PRIVATE
+        mov     w2, w24
+        mov     x3, #0
+        SYSCALL SYS_futex
+        mov     w10, #-1
+        ldaddal w10, w11, [x26]
+        b       3b
+
+// uint64 xs_victim(void) -> x0 = the expert (key) with the lowest score of
+// those that may lose their slot, the first of equal ones, or -1. Leaf, x9-x14,
+// v0-v7, v16-v20.
+xs_victim:
+        ADR_L   x9, xs_st
+        ldp     x10, x11, [x9, #XS_SC]          // scores, rm
+        ldr     x12, [x9, #XS_KEYS]
+        movz    w13, #0x7f80, lsl #16
+        dup     v16.4s, w13
+        mov     v17.16b, v16.16b
+        mov     v18.16b, v16.16b
+        mov     v19.16b, v16.16b
+        mov     x14, x10
+1:      ldp     q0, q1, [x10], #32
+        ldp     q2, q3, [x10], #32
+        ldp     q4, q5, [x11], #32
+        ldp     q6, q7, [x11], #32
+        fmax    v0.4s, v0.4s, v4.4s             // (rm: 0, or +inf; scores are not
+        fmax    v1.4s, v1.4s, v5.4s             // below 0)
+        fmax    v2.4s, v2.4s, v6.4s
+        fmax    v3.4s, v3.4s, v7.4s
+        fmin    v16.4s, v16.4s, v0.4s
+        fmin    v17.4s, v17.4s, v1.4s
+        fmin    v18.4s, v18.4s, v2.4s
+        fmin    v19.4s, v19.4s, v3.4s
+        subs    x12, x12, #16
+        b.hi    1b
+        fmin    v16.4s, v16.4s, v17.4s
+        fmin    v18.4s, v18.4s, v19.4s
+        fmin    v16.4s, v16.4s, v18.4s
+        fminv   s20, v16.4s
+        fmov    w12, s20
+        cmp     w12, w13
+        b.eq    9f                              // all pinned
+        ldr     x11, [x9, #XS_RM]
+        mov     x0, #0
+2:      ldr     w10, [x14, x0, lsl #2]          // the first with it
+        ldr     w13, [x11, x0, lsl #2]
+        cmp     w10, w12
+        ccmp    w13, #0, #0, eq
+        b.eq    8f
+        add     x0, x0, #1
+        b       2b
+8:      ret
+9:      mov     x0, #-1
+        ret
+
+// void xs_pin(uint32 key w0): the expert keeps its slot until xs_unpin. Leaf,
+// x9-x11.
+xs_pin:
+        ADR_L   x9, xs_st
+        ldr     x10, [x9, #XS_RM]
+        movz    w11, #0x7f80, lsl #16
+        str     w11, [x10, w0, uxtw #2]
+        ldp     x10, x11, [x9, #XS_PINS]        // the list, its length
+        str     w0, [x10, x11, lsl #2]
+        add     x11, x11, #1
+        str     x11, [x9, #XS_NPIN]
+        ret
+
+// void xs_unpin(void): the pinned experts may lose their slots, unless they
+// have already (a prompt's). Leaf, x9-x15.
+xs_unpin:
+        ADR_L   x9, xs_st
+        ldp     x10, x11, [x9, #XS_PINS]
+        str     xzr, [x9, #XS_NPIN]
+        cbz     x11, 2f
+        ldr     x12, [x9, #XS_WHERE]
+        ldr     x13, [x9, #XS_RM]
+1:      ldr     w14, [x10], #4
+        ldr     w15, [x12, x14, lsl #2]
+        cbz     w15, 3f
+        str     wzr, [x13, x14, lsl #2]
+3:      subs    x11, x11, #1
+        b.ne    1b
+2:      ret
+
+// int xs_load(uint32 key w0) -> x0 = 0, or -1 when no slot can be had: the
+// expert gets one, pinned, and its two reads go to its disk's threads
+xs_load:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, xs_st
+        mov     w20, w0
+        ldp     x21, x9, [x19, #XS_USED]        // slots ever used, all
+        cmp     x21, x9
+        b.hs    1f
+        add     x9, x21, #1
+        str     x9, [x19, #XS_USED]
+        b       2f
+1:      bl      xs_victim
+        tbnz    x0, #63, 9f
+        ldr     x9, [x19, #XS_WHERE]
+        ldr     w21, [x9, x0, lsl #2]
+        sub     w21, w21, #1                    // its slot
+        str     wzr, [x9, x0, lsl #2]
+        ldr     x9, [x19, #XS_RM]
+        movz    w10, #0x7f80, lsl #16
+        str     w10, [x9, x0, lsl #2]
+2:      ldr     x9, [x19, #XS_WHERE]
+        add     w10, w21, #1
+        str     w10, [x9, x20, lsl #2]
+        ldr     x9, [x19, #XS_KEYOF]
+        str     w20, [x9, x21, lsl #2]
+        mov     w0, w20
+        bl      xs_pin
+        ldr     x9, [x19, #XS_FLAGS]
+        add     x22, x9, x21, lsl #3
+        str     xzr, [x22]                      // (before the request is seen)
+        ldp     x12, x17, [x19, #XS_EB]         // bytes of an expert, of its gate/up
+        ldr     x10, [x19, #XS_ARENA]
+        madd    x23, x21, x12, x10              // the slot's rows
+        ADR_L   x24, xs_dev                     // on the fast disk, else the second
+        ldr     x9, [x24, #XD_TAB]
+        cbz     x9, 3f
+        add     x9, x9, x20, lsl #XE_SHIFT
+        ldr     w10, [x9, #XE_PLACE]
+        cbnz    w10, 4f
+3:      add     x24, x24, #XD_SZ
+        ldr     x9, [x24, #XD_TAB]
+        add     x9, x9, x20, lsl #XE_SHIFT
+        ldr     w10, [x9, #XE_PLACE]
+4:      sub     w10, w10, #1
+        ldr     x11, [x24, #XD_FIRST]
+        madd    x11, x10, x12, x11              // its offset there
+        ldr     x13, [x19, #XS_CHECK]           // 0: the sums compared at an expert's
+        cbnz    x13, 5f                         // first read, 1: never, 2: always
+        ldr     x14, [x19, #XS_SEEN]
+        ldrb    w13, [x14, x20]
+        mov     w15, #1
+        strb    w15, [x14, x20]
+        eor     w13, w13, #1
+        b       6f
+5:      lsr     x13, x13, #1
+6:      ldr     x14, [x24, #XD_HEAD]
+        add     x16, x24, #XD_DONE
+7:      ldar    x15, [x16]                      // room for two
+        sub     x15, x14, x15
+        cmp     x15, #XS_RINGMAX
+        b.ls    8f
+        yield
+        b       7b
+8:      ldr     x16, [x24, #XD_RINGP]
+        and     x15, x14, #(XS_RING - 1)
+        add     x15, x16, x15, lsl #XR_SHIFT
+        stp     x23, x11, [x15, #XR_DST]
+        str     x22, [x15, #XR_FLAG]
+        ldr     w18, [x9, #XE_CGU]
+        stp     w17, w18, [x15, #XR_LEN]
+        str     w13, [x15, #XR_CHK]
+        add     x14, x14, #1
+        and     x15, x14, #(XS_RING - 1)
+        add     x15, x16, x15, lsl #XR_SHIFT
+        add     x23, x23, x17
+        add     x11, x11, x17
+        stp     x23, x11, [x15, #XR_DST]
+        add     x22, x22, #4
+        str     x22, [x15, #XR_FLAG]
+        sub     x17, x12, x17
+        ldr     w18, [x9, #XE_CDN]
+        stp     w17, w18, [x15, #XR_LEN]
+        str     w13, [x15, #XR_CHK]
+        add     x14, x14, #1
+        stlr    x14, [x24]                      // XD_HEAD: after the requests
+        add     x9, x24, #XD_KICK
+        mov     w10, #1
+        ldaddal w10, w11, [x9]
+        dmb     ish                             // before the look at XD_SLEEP
+        ldr     w10, [x24, #XD_SLEEP]
+        cbz     w10, 81f
+        mov     x0, x9
+        mov     x1, #FUTEX_WAKE_PRIVATE
+        mov     x2, #0x7fffffff
+        SYSCALL SYS_futex
+81:     mov     x0, #0
+        b       91f
+9:      mov     x0, #-1
+91:     ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void xs_drain(void): waits until all requests are finished. Leaf, x9-x13.
+xs_drain:
+        ADR_L   x9, xs_dev
+        mov     x10, #XS_DEVS
+1:      ldr     x11, [x9, #XD_HEAD]
+        add     x12, x9, #XD_DONE
+2:      ldaxr   x13, [x12]
+        cmp     x13, x11
+        b.hs    3f
+        WAIT_EV
+        b       2b
+3:      add     x9, x9, #XD_SZ
+        subs    x10, x10, #1
+        b.ne    1b
+        ret
+
+// void xs_fill(void): the most popular experts into the slots, and a line about
+// it. Their scores, below any use's, fall with their rank.
+xs_fill:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, xs_st
+        bl      sys_clock_ns
+        mov     x24, x0
+        ldr     x20, [x19, #XS_KEYS]
+        ldr     x21, [x19, #XS_ORDER]
+        mov     x9, #0                          // order[rank] = key + 1; ranks that
+1:      str     wzr, [x21, x9, lsl #2]          // are no order: as the keys come
+        add     x9, x9, #1
+        cmp     x9, x20
+        b.lo    1b
+        ADR_L   x9, xs_dev
+        ldr     x10, [x9, #XD_TAB]
+        ldr     x11, [x9, #(XD_SZ + XD_TAB)]
+        cmp     x10, #0
+        csel    x10, x11, x10, eq
+        mov     x9, #0
+2:      add     x11, x10, x9, lsl #XE_SHIFT
+        ldr     w11, [x11, #XE_RANK]
+        cmp     x11, x20
+        b.hs    3f
+        ldr     w12, [x21, x11, lsl #2]
+        cbnz    w12, 3f
+        add     w12, w9, #1
+        str     w12, [x21, x11, lsl #2]
+        add     x9, x9, #1
+        cmp     x9, x20
+        b.lo    2b
+        b       5f
+3:      mov     x9, #0
+4:      add     w12, w9, #1
+        str     w12, [x21, x9, lsl #2]
+        add     x9, x9, #1
+        cmp     x9, x20
+        b.lo    4b
+5:      ucvtf   s0, x20                         // score 1 - (rank + 1) / (keys + 1), in
+        fmov    s1, #1.0                        // (0, 1); a use's is 1 or more
+        fadd    s0, s0, s1
+        mov     x22, #0
+        ldr     x9, [x19, #XS_SC]
+6:      ldr     w10, [x21, x22, lsl #2]
+        sub     w10, w10, #1
+        add     x22, x22, #1
+        ucvtf   s2, x22
+        fdiv    s2, s2, s0
+        fsub    s2, s1, s2
+        str     s2, [x9, x10, lsl #2]
+        cmp     x22, x20
+        b.lo    6b
+        ldr     x23, [x19, #XS_SLOTS]
+        mov     x22, #0
+7:      ldr     w0, [x21, x22, lsl #2]
+        sub     w0, w0, #1
+        bl      xs_load
+        add     x22, x22, #1
+        cmp     x22, x23
+        b.lo    7b
+        bl      xs_drain
+        bl      xs_unpin
+        fmov    s0, #1.0
+        str     s0, [x19, #XS_NOW]
+        bl      sys_clock_ns
+        sub     x24, x0, x24
+        mov     x0, #2
+        ADR_L   x1, xs_m_f1
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x23
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_f2
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_f3
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x9, [x19, #XS_EB]
+        mul     x1, x23, x9
+        lsr     x1, x1, #20
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_f4
+        bl      write_cstr
+        ucvtf   d0, x24
+        ADR_L   x9, xs_1e6
+        ldr     d1, [x9]
+        fdiv    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        mov     x0, #2
+        ADR_L   x1, xs_m_f5
+        bl      write_cstr
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void xs_need(uint64 l x0, const uint32 *ids x1, uint64 n x2): the n experts
+// (all different, at most XS_NMAX) that the next jobs of layer l run. XS_ACT = 1
+// and xs_ord, xs_oe say in which order (xs_gu_at, xs_dn_at): the ones in memory,
+// then the others, whose reads are on their way. XS_ACT = 0 when the layer's
+// experts are not in a store.
+xs_need:
+        ADR_L   x9, xs_st
+        str     xzr, [x9, #XS_ACT]
+        ldr     x10, [x9, #XS_NL]
+        cmp     x0, x10
+        b.lo    1f
+        ret
+1:      stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x9
+        mov     x21, x1
+        mov     x22, x2
+        cbnz    x0, 2f                          // a new pass
+        ldr     s0, [x19, #XS_NOW]
+        fmov    s1, #1.0
+        fadd    s0, s0, s1
+        str     s0, [x19, #XS_NOW]
+2:      bl      xs_layer
+        bl      xs_unpin
+        mov     x23, #0                         // the ones with a slot keep it
+3:      ldr     w9, [x21, x23, lsl #2]
+        ldr     x10, [x19, #XS_ROW]
+        ldr     w10, [x10, x9, lsl #2]
+        cbz     w10, 4f
+        add     w0, w20, w9
+        bl      xs_pin
+4:      add     x23, x23, #1
+        cmp     x23, x22
+        b.lo    3b
+        mov     x23, #0                         // the others get one
+        mov     x24, #0
+5:      ldr     w9, [x21, x23, lsl #2]
+        ldr     x10, [x19, #XS_ROW]
+        ldr     w10, [x10, x9, lsl #2]
+        cbnz    w10, 6f
+        add     w0, w20, w9
+        bl      xs_load
+        cbz     x0, 51f
+        XSERR   xs_m_small                      // (xs_open left enough slots)
+51:     add     x24, x24, #1
+6:      ldr     w9, [x21, x23, lsl #2]          // and all the score of this use
+        add     w9, w9, w20
+        ldr     x10, [x19, #XS_SC]
+        ldr     s0, [x19, #XS_NOW]
+        str     s0, [x10, x9, lsl #2]
+        add     x23, x23, #1
+        cmp     x23, x22
+        b.lo    5b
+        ldp     x9, x10, [x19, #XS_CNT]         // experts named, read
+        add     x9, x9, x22
+        add     x10, x10, x24
+        stp     x9, x10, [x19, #XS_CNT]
+        ADR_L   x11, xs_ord                     // the order: first those whose rows
+        ADR_L   x12, xs_oe                      // are there
+        ldr     x13, [x19, #XS_ROW]
+        ldr     x14, [x19, #XS_FLAGS]
+        mov     x15, #1                         // both flags set
+        movk    x15, #1, lsl #32
+        mov     x16, #0                         // position
+        mov     x10, #0                         // k
+        ADR_L   x17, xs_late
+        mov     x18, #0                         // the late ones
+7:      ldr     w9, [x21, x10, lsl #2]
+        ldr     w23, [x13, x9, lsl #2]
+        sub     w23, w23, #1
+        add     x23, x14, x23, lsl #3
+        ldar    x23, [x23]
+        cmp     x23, x15
+        b.ne    8f
+        str     w10, [x11, x16, lsl #2]
+        str     w9, [x12, x16, lsl #2]
+        add     x16, x16, #1
+        b       9f
+8:      str     w10, [x17, x18, lsl #2]
+        add     x18, x18, #1
+9:      add     x10, x10, #1
+        cmp     x10, x22
+        b.lo    7b
+        cbz     x18, 11f
+10:     ldr     w10, [x17], #4
+        ldr     w9, [x21, x10, lsl #2]
+        str     w10, [x11, x16, lsl #2]
+        str     w9, [x12, x16, lsl #2]
+        add     x16, x16, #1
+        subs    x18, x18, #1
+        b.ne    10b
+11:     ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// xs_layer(l x0): XS_ACT, XS_ROW of layer l; x20 = its first key, x19 = xs_st.
+// Leaf, x9, x10.
+xs_layer:
+        ldr     x9, [x19, #XS_NEXP]
+        mul     x20, x0, x9
+        ldr     x10, [x19, #XS_WHERE]
+        add     x10, x10, x20, lsl #2
+        str     x10, [x19, #XS_ROW]
+        mov     x9, #1
+        str     x9, [x19, #XS_ACT]
+        ret
+
+// xs_gu(expert x9) -> x9 = the gate/up rows of the current layer's expert,
+// once they are read; xs_dn: its down rows. xs_gu_at, xs_dn_at(position x9) ->
+// x9 = the rows of the expert at a position of xs_need's order, x10 = its index
+// among the named. Called from items: x11 and x18 clobbered, all others kept.
+xs_gu_at:
+        ADR_L   x11, xs_ord
+        ldr     w10, [x11, x9, lsl #2]
+        ADR_L   x11, xs_oe
+        ldr     w9, [x11, x9, lsl #2]
+xs_gu:
+        stp     x12, x13, [sp, #-16]!
+        mov     x12, #0                         // the part's flag, its offset
+        mov     x13, #0
+        b       1f
+xs_dn_at:
+        ADR_L   x11, xs_ord
+        ldr     w10, [x11, x9, lsl #2]
+        ADR_L   x11, xs_oe
+        ldr     w9, [x11, x9, lsl #2]
+xs_dn:
+        stp     x12, x13, [sp, #-16]!
+        mov     x12, #4
+        ADR_L   x11, xs_st
+        ldr     x13, [x11, #XS_GUB]
+1:      ADR_L   x11, xs_st
+        ldr     x18, [x11, #XS_ROW]
+        ldr     w9, [x18, x9, lsl #2]
+        sub     w9, w9, #1                      // its slot
+        ldr     x18, [x11, #XS_FLAGS]
+        add     x18, x18, x9, lsl #3
+        add     x18, x18, x12
+        ldr     x12, [x11, #XS_EB]
+        madd    x13, x9, x12, x13
+        ldr     x11, [x11, #XS_ARENA]
+        add     x9, x11, x13
+        ldar    w11, [x18]
+        cbz     w11, 2f
+        ldp     x12, x13, [sp], #16
+        ret
+2:      mrs     x12, cntvct_el0                 // on its way
+3:      ldaxr   w11, [x18]
+        cbnz    w11, 4f
+        WAIT_EV
+        b       3b
+4:      mrs     x13, cntvct_el0
+        sub     x13, x13, x12
+        ADR_L   x11, (xs_st + XS_WAITED)
+        ldadd   x13, x12, [x11]
+        ldp     x12, x13, [sp], #16
+        ret
+
+// A prompt's pass over a layer names more experts than there may be slots:
+//
+// uint64 xs_pass_open(uint64 l x0, uint32 *ord x1, uint64 m x2, uint64 n x3,
+//                     const uint32 *start x4, const uint32 *list x5)
+// layer l runs the m experts of ord for n tokens; the pairs (token << 4 | choice)
+// of expert e are list[start[e]] .. list[start[e + 1] - 1]. -> x0 = 0 when the
+// layer's experts are not in a store; else m, and ord has those with a slot
+// first, each part in its order, and the first reads of the others are on their
+// way. Then the caller runs them in turn with xs_run, or one by one: before
+// position p xs_pass_expert(p), after it xs_pass_done(p, p + 1).
+xs_pass_open:
+        ADR_L   x9, xs_st
+        str     xzr, [x9, #XS_ACT]
+        ldr     x10, [x9, #XS_NL]
+        cmp     x0, x10
+        b.lo    1f
+        mov     x0, #0
+        ret
+1:      stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x9
+        mov     x21, x1
+        mov     x22, x2
+        stp     x4, x5, [x19, #XS_PSTART]
+        str     x1, [x19, #XS_PORD]
+        str     x2, [x19, #XS_PM]
+        cbnz    x0, 2f                          // the prompt's tokens as passes of
+        ldr     s0, [x19, #XS_NOW]              // their own: XS_PNOW + 1 ..
+        str     s0, [x19, #XS_PNOW]
+        ucvtf   s1, x3
+        fadd    s0, s0, s1
+        str     s0, [x19, #XS_NOW]
+2:      bl      xs_layer
+        str     x20, [x19, #XS_PKEY]
+        bl      xs_unpin
+        ADR_L   x24, xs_late
+        mov     x23, #0                         // position
+        mov     x9, #0
+        mov     x15, #0                         // with a slot
+        mov     x16, #0                         // without
+        str     xzr, [x19, #XS_PR]
+        cbz     x22, 5f
+3:      ldr     w12, [x21, x23, lsl #2]
+        ldr     x10, [x19, #XS_ROW]
+        ldr     w10, [x10, x12, lsl #2]
+        cbz     w10, 4f
+        str     w12, [x21, x15, lsl #2]         // (never past the one just read)
+        add     x15, x15, #1
+        add     w0, w20, w12
+        ldr     x10, [x19, #XS_RM]              // pinned
+        movz    w11, #0x7f80, lsl #16
+        str     w11, [x10, x0, lsl #2]
+        b       41f
+4:      str     w12, [x24, x16, lsl #2]
+        add     x16, x16, #1
+41:     add     x23, x23, #1
+        cmp     x23, x22
+        b.lo    3b
+        str     x15, [x19, #XS_PR]
+        ldp     x9, x10, [x19, #XS_CNTP]        // experts named, read
+        add     x9, x9, x22
+        add     x10, x10, x16
+        stp     x9, x10, [x19, #XS_CNTP]
+        cbz     x16, 5f
+        add     x11, x21, x15, lsl #2
+42:     ldr     w12, [x24], #4
+        str     w12, [x11], #4
+        subs    x16, x16, #1
+        b.ne    42b
+5:      ldr     x0, [x19, #XS_PR]
+        str     x0, [x19, #XS_PQ]
+        ldr     x9, [x19, #XS_AHEAD]
+        add     x0, x0, x9
+        bl      xs_pass_ahead
+        mov     x0, x22
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void xs_pass_ahead(uint64 end x0): slots and reads for the pass's experts
+// before position end, as far as slots can be had
+xs_pass_ahead:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        ADR_L   x19, xs_st
+        ldr     x9, [x19, #XS_PM]
+        cmp     x0, x9
+        csel    x20, x0, x9, lo
+        ldr     x21, [x19, #XS_PQ]
+1:      cmp     x21, x20
+        b.hs    2f
+        ldr     x9, [x19, #XS_PORD]
+        ldr     w0, [x9, x21, lsl #2]
+        ldr     x9, [x19, #XS_PKEY]
+        add     w0, w0, w9
+        bl      xs_load
+        cbnz    x0, 2f
+        add     x21, x21, #1
+        b       1b
+2:      str     x21, [x19, #XS_PQ]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void xs_pass_done(uint64 a x0, uint64 b x1): the pass's experts at positions
+// a .. b - 1 have run: they may lose their slots; the score of each is its last
+// token's. Leaf, x0-x17.
+xs_pass_done:
+        ADR_L   x9, xs_st
+        ldr     x10, [x9, #XS_PORD]
+        ldr     x11, [x9, #XS_PKEY]
+        ldp     x12, x13, [x9, #XS_PSTART]
+        ldp     x14, x15, [x9, #XS_SC]          // scores, rm
+        ldr     s1, [x9, #XS_PNOW]
+1:      cmp     x0, x1
+        b.hs    2f
+        ldr     w2, [x10, x0, lsl #2]           // e
+        add     x3, x12, x2, lsl #2
+        ldr     w3, [x3, #4]                    // the end of its pairs
+        sub     w3, w3, #1
+        ldr     w3, [x13, x3, lsl #2]
+        lsr     w3, w3, #4                      // its last token
+        add     w3, w3, #1
+        ucvtf   s0, w3
+        fadd    s0, s0, s1
+        add     w2, w2, w11
+        str     s0, [x14, x2, lsl #2]
+        str     wzr, [x15, x2, lsl #2]
+        add     x0, x0, #1
+        b       1b
+2:      ret
+
+// uint64 xs_pass_expert(uint64 p x0) -> x0 = the expert at position p of the
+// pass, its rows read
+xs_pass_expert:
+        stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        ADR_L   x19, xs_st
+        mov     x20, x0
+        ldr     x9, [x19, #XS_PR]               // the reads go on ahead of it
+        cmp     x0, x9
+        csel    x0, x0, x9, hi
+        ldr     x9, [x19, #XS_AHEAD]
+        add     x0, x0, x9
+        bl      xs_pass_ahead
+        ldr     x9, [x19, #XS_PQ]
+        cmp     x20, x9
+        b.lo    1f
+        XSERR   xs_m_small                      // (a slot is free after each expert)
+1:      ldr     x9, [x19, #XS_PORD]
+        ldr     w20, [x9, x20, lsl #2]
+        mov     x9, x20
+        bl      xs_gu
+        mov     x9, x20
+        bl      xs_dn
+        mov     x0, x20
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void xs_run(void (*fn)(uint64 i, ..) x0): fn(i) for all positions i of the
+// pass as jobs of the pool: the experts that had a slot, then the others in
+// jobs of XS_AHEAD with the reads of the next job on their way. fn adds XS_BASE
+// to its i.
+xs_run:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x19, xs_st
+        mov     x20, x0
+        ldr     x21, [x19, #XS_PM]
+        mov     x22, #0                         // a
+        ldr     x23, [x19, #XS_PR]              // b
+        cbz     x23, 2f
+1:      str     x22, [x19, #XS_BASE]
+        mov     x0, x20
+        sub     x1, x23, x22
+        bl      tp_for
+        mov     x0, x22
+        mov     x1, x23
+        bl      xs_pass_done
+        mov     x22, x23
+2:      cmp     x22, x21
+        b.hs    3f
+        ldr     x24, [x19, #XS_AHEAD]
+        add     x0, x22, x24, lsl #1
+        bl      xs_pass_ahead
+        ldr     x9, [x19, #XS_PQ]
+        add     x23, x22, x24
+        cmp     x23, x9
+        csel    x23, x23, x9, lo
+        cmp     x23, x22
+        b.hi    1b
+        XSERR   xs_m_small                      // (nothing is pinned here)
+3:      str     xzr, [x19, #XS_BASE]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
+
+// void xs_report(void): a line of statistics, after the answer's
+xs_report:
+        ADR_L   x9, xs_st
+        ldr     x10, [x9, #XS_NL]
+        cbnz    x10, 1f
+        ret
+1:      stp     x29, x30, [sp, #-32]!
+        stp     x19, x20, [sp, #16]
+        mov     x19, x9
+        .irp    f, 1, 2, 3, 4
+        mov     x0, #2
+        ADR_L   x1, xs_m_r\f
+        bl      write_cstr
+        mov     x0, #2
+        .if     \f == 1
+        ldr     x1, [x19, #(XS_CNTP + 8)]
+        .elseif \f == 2
+        ldr     x1, [x19, #XS_CNTP]
+        .elseif \f == 3
+        ldr     x1, [x19, #(XS_CNT + 8)]
+        .else
+        ldr     x1, [x19, #XS_CNT]
+        .endif
+        bl      write_u64
+        .endr
+        mov     x0, #2
+        ADR_L   x1, xs_m_r5
+        bl      write_cstr
+        ADR_L   x9, xs_dev
+        ldr     x1, [x9, #XD_BYTES]
+        ldr     x10, [x9, #(XD_SZ + XD_BYTES)]
+        add     x1, x1, x10
+        lsr     x1, x1, #20
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_r6
+        bl      write_cstr
+        ldr     x9, [x19, #XS_WAITED]
+        ucvtf   d0, x9
+        mrs     x9, cntfrq_el0
+        ucvtf   d1, x9
+        fdiv    d0, d0, d1
+        mov     x9, #1000
+        ucvtf   d1, x9
+        fmul    d0, d0, d1
+        mov     x0, #2
+        bl      write_f64_2dp
+        mov     x0, #2
+        ADR_L   x1, xs_m_r7
+        bl      write_cstr
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+        .section .rodata
+        .balign 8
+xs_magic: .ascii "ASMXST1\0"
+xs_1e6: .double 1000000.0
+xs_m_nouse: .asciz "[asm-llm] --xs: this model file has its experts itself\n"
+xs_m_none: .asciz "[asm-llm] this model's experts are in store files: give them with --xs (and --xs2)\n"
+xs_m_types: .asciz "[asm-llm] --xs: experts of these types or sizes cannot be read from a store\n"
+xs_m_missing: .asciz "[asm-llm] --xs: some experts are in none of the store files given\n"
+xs_m_small: .asciz "[asm-llm] --xs-mem is too small for the experts of one pass\n"
+xs_m_nomem: .asciz "[asm-llm] --xs-mem: no memory for the experts\n"
+xs_m_thread: .asciz "[asm-llm] --xs: cannot start the I/O threads\n"
+xs_m_open: .asciz "[asm-llm] --xs: cannot open a store file\n"
+xs_m_file: .asciz "[asm-llm] --xs: not a whole store file of this model\n"
+xs_m_read: .asciz "[asm-llm] --xs: reading an expert failed\n"
+xs_m_crc: .asciz "[asm-llm] --xs: an expert's rows differ from their sum in the store (a bad disk or file)\n"
+xs_m_f1: .asciz "[asm-llm] experts: "
+xs_m_f2: .asciz " of "
+xs_m_f3: .asciz " in memory, "
+xs_m_f4: .asciz " MiB, read in "
+xs_m_f5: .asciz " ms\n"
+xs_m_r1: .asciz "[asm-llm] experts: read "
+xs_m_r2: .asciz " of "
+xs_m_r3: .asciz " for the prompt, "
+xs_m_r4: .asciz " of "
+xs_m_r5: .asciz " for the answer; "
+xs_m_r6: .asciz " MiB from disk in all, the threads waited "
+xs_m_r7: .asciz " ms for it\n"
+
+        .bss
+        .balign 64
+xs_st:  .skip XS_STSZ
+        .balign 256
+xs_dev: .skip XS_DEVS * XD_SZ
+xs_path: .skip XS_DEVS * 8                      // --xs, --xs2
+xs_opt_mem: .skip 8                                 // --xs-mem, MiB (0: XS_MEM_DEF)
+xs_opt_cpus: .skip 8                                // --xs-cpus, a mask (0: those the pool leaves)
+xs_opt_thr: .skip 8                             // --xs-threads, a disk (0: XS_THR_DEF)
+xs_opt_check: .skip 8                               // --xs-check: 0 first read, 1 never, 2 always
+xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
+xs_oe:  .skip XS_NMAX * 4                       // named, the expert
+xs_late: .skip XS_NMAX * 4
+        .balign 64
+xs_rings: .skip XS_DEVS * (XS_RING << XR_SHIFT)

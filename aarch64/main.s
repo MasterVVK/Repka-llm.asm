@@ -212,6 +212,12 @@ _start:
         FLAG    flg_lookup, .Lopt_lookup
         FLAG    flg_lookmin, .Lopt_lookmin
         FLAG    flg_lookfirst, .Lopt_lookfirst
+        FLAG    flg_xs, .Lopt_xs
+        FLAG    flg_xs2, .Lopt_xs2
+        FLAG    flg_xsmem, .Lopt_xsmem
+        FLAG    flg_xscpus, .Lopt_xscpus
+        FLAG    flg_xsthr, .Lopt_xsthr
+        FLAG    flg_xscheck, .Lopt_xscheck
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -405,6 +411,27 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_LOOKFIRST]
         b       .Lnext
+.Lopt_xs: NEXT_ARG x0                // the experts' store files (xstore.s)
+        ADR_L   x1, xs_path
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_xs2: NEXT_ARG x0
+        ADR_L   x1, xs_path
+        str     x0, [x1, #8]
+        b       .Lnext
+        .irp    o, mem, thr, check
+.Lopt_xs\o: NEXT_ARG x0
+        bl      parse_u64
+        ADR_L   x1, xs_opt_\o
+        str     x0, [x1]
+        b       .Lnext
+        .endr
+.Lopt_xscpus: NEXT_ARG x0            // a list: 0-3 or 0,1
+        bl      xs_parse_cpus
+        cbz     x0, .Lusage
+        ADR_L   x1, xs_opt_cpus
+        str     x0, [x1]
+        b       .Lnext
 .Lopt_nohp:
         str     xzr, [x24, #O_HP]
         b       .Lnext
@@ -520,6 +547,16 @@ _start:
         bl      write_cstr
         ldr     x0, [x24, #O_THREADS]
         bl      tp_init
+        ldr     x0, [x24, #O_TOKENIZE]  // a model whose experts are on disk
+        cbnz    x0, .Lxs_ready
+        bl      xs_open
+        ldr     x0, [x24, #O_GPU]       // (their rows are not where --gpu reads)
+        cbz     x0, .Lxs_ready
+        ADR_L   x0, xs_st
+        ldr     x0, [x0, #XS_NL]
+        cbz     x0, .Lxs_ready
+        ERR     msg_err_xsgpu
+.Lxs_ready:
         ldr     x0, [x24, #O_GPU]       // --gpu: the GPU's context and thread, on
         cbz     x0, .Lgpu_ready         // a CPU the pool leaves
         bl      gpux_init
@@ -1409,6 +1446,7 @@ _start:
         mov     x0, #2
         ADR_L   x1, msg_close_nl
         bl      write_cstr
+        bl      xs_report               // the experts read from disk
 .Lmtp_report:
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats
         cbz     x0, 76f
@@ -2764,6 +2802,13 @@ flg_mtpfirst: .asciz "--mtp-first"
 flg_lookup: .asciz "--lookup"
 flg_lookmin: .asciz "--lookup-min"
 flg_lookfirst: .asciz "--lookup-first"
+flg_xs: .asciz "--xs"
+flg_xs2: .asciz "--xs2"
+flg_xsmem: .asciz "--xs-mem"
+flg_xscpus: .asciz "--xs-cpus"
+flg_xsthr: .asciz "--xs-threads"
+flg_xscheck: .asciz "--xs-check"
+msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -2887,6 +2932,13 @@ msg_usage:
         .ascii "                       latest earlier occurrence of its last 16 tokens (or fewer, down to --lookup-min), the tokens\n"
         .ascii "                       that followed, one fewer than the match has; with --mtp-spec in the passes the MTP block\n"
         .ascii "                       leaves without drafts (its first draft below --mtp-first)\n"
+        .ascii "  --xs <file>          Qwen4 whose experts are on disk (a model file without them): their store file on the fast\n"
+        .ascii "                       disk; --xs2 <file>: the rest of them on a second one\n"
+        .ascii "  --xs-mem <MiB>       With --xs: memory for experts (default 8192)\n"
+        .ascii "  --xs-cpus <list>     With --xs: the CPUs of the threads that read them (0-3 or 0,1; default: all that the\n"
+        .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
+        .ascii "  --xs-check <n>       With --xs: an expert's rows compared with their CRC-32: 0 the first time they are read\n"
+        .ascii "                       (default), 1 never, 2 always\n"
         .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
         .asciz "  --lookup-min <m>     With --lookup: the shortest match that drafts (1-16; default 2, with --lookup-first --mtp-draft + 1)\n"
 

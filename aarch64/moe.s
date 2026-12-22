@@ -88,6 +88,7 @@ moe_validate:
         add     x10, x9, x8, lsl #5
         cmp     x10, x1
         b.hi    9f
+        tbnz    w2, #9, 8f                      // in store files: xs_open checks them
         add     x10, x0, x9                     // entry
         mov     x11, x8
 1:      cbz     x11, 8f
@@ -158,7 +159,12 @@ moe_validate:
 // (gate/up and down of each) into the 4-row interleaved copy of the file
 // (repack_model)
 moe_repack_layer:
-        stp     x29, x30, [sp, #-48]!
+        ADR_L   x9, g_ctx
+        ldr     x9, [x9, #CTX_MMAP_BASE]
+        ldr     w9, [x9, #HDR_FLAGS]
+        tbz     w9, #9, 1f                      // HDR_FLAG_XSTORE: no rows here
+        ret
+1:      stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         ADR_L   x19, g_ctx
@@ -323,6 +329,10 @@ moe_ffn:
         add     x25, x25, #1
         cmp     x25, x26
         b.lo    2b
+        mov     x0, x20                         // (from disk: their slots and reads)
+        mov     x1, x27
+        mov     x2, x26
+        bl      xs_need
         mov     x0, x28
         mov     x1, x26
         bl      softmax
@@ -661,6 +671,12 @@ moe_few:
         add     x26, x26, #1
         b       5b
 9:      str     x27, [x24, #MF_N]
+        ldr     x0, [x19, #CTX_MOE_TAB]         // (from disk: their slots and reads)
+        sub     x0, x23, x0
+        lsr     x0, x0, #5
+        ADR_L   x1, mf_ue
+        mov     x2, x27
+        bl      xs_need
         MPROF   10
         ldr     w1, [x23, #MOE_TAB_TGU]         // gate/up: (expert, chunk) items
         ldr     x0, [x19, #CTX_DIM]
@@ -915,7 +931,17 @@ mf_down_item:
         ldr     x10, [x19, #MF_EB]
         ldr     x23, [x19, #MF_W]
         madd    x23, x9, x10, x23               // its rows
-        cbnz    x26, 2f
+        ADR_L   x9, xs_st                       // from disk: the u-th in the order of
+        ldr     x9, [x9, #XS_ACT]               // xs_need
+        cbz     x9, 13f
+        mov     x9, x20
+        cbnz    x26, 11f
+        bl      xs_gu_at
+        b       12f
+11:     bl      xs_dn_at
+12:     mov     x23, x9
+        mov     x20, x10
+13:     cbnz    x26, 2f
         ldr     x24, [x19, #MF_KT]
         b       3f
 2:      ADR_L   x24, q5k_x_kernels
@@ -1056,7 +1082,17 @@ mf_gu_xn:
         ldr     x10, [x19, #MF_EB]
         ldr     x23, [x19, #MF_W]
         madd    x23, x9, x10, x23               // its rows
-        ADR_L   x9, mf_un
+        ADR_L   x9, xs_st                       // from disk: the u-th in the order of
+        ldr     x9, [x9, #XS_ACT]               // xs_need (gate/up: x17 = 4, down: 0)
+        cbz     x9, 13f
+        mov     x9, x20
+        cbz     x17, 11f
+        bl      xs_gu_at
+        b       12f
+11:     bl      xs_dn_at
+12:     mov     x23, x9
+        mov     x20, x10
+13:     ADR_L   x9, mf_un
         ldr     w25, [x9, x20, lsl #2]          // its slots
         ADR_L   x24, mf_us
         add     x24, x24, x20, lsl #5
@@ -1226,6 +1262,7 @@ iq4xs_x_kernels:
         .equ ML_GX,     112                     // experts the GPU took (gpux.s)
         .equ ML_PASS,   120                     // 0: the others, 1: the GPU's here
         .equ ML_WHOLE,  128                     // 1: an expert an item (moe_exp_item)
+        .equ ML_XS,     136                     // experts in xs_pass_open's order, or 0
         .equ ML_SZ,     144
 moe_layer_batch:
         stp     x29, x30, [sp, #-ML_SZ]!
@@ -1357,10 +1394,16 @@ moe_layer_batch:
         mov     x0, x22                         // the experts one by one, each on
         mov     x1, x25                         // one thread for all its tokens
         bl      mx_order
-        mov     x1, x0
+        mov     x28, x0
+        bl      .Lml_xopen                      // from disk: as they are read
+        cbz     x0, 81f
+        ADR_L   x0, moe_exp_item
+        bl      xs_run
+        b       82f
+81:     mov     x1, x28
         ADR_L   x0, moe_exp_item
         bl      tp_for
-        MPROF   2
+82:     MPROF   2
         b       .Lml_acc
 9:      ldr     x9, [x19, #CTX_MOE_TAB]         // the layer's entry; the types of
         add     x9, x9, x20, lsl #5             // its matrices for fb_mm (as
@@ -1379,9 +1422,28 @@ moe_layer_batch:
         mov     x1, x21
         bl      gpux_select
         str     x0, [sp, #ML_GX]
-12:     mov     x26, #0                         // expert e
+12:     mov     x0, #0
+        ADR_L   x9, xs_st                       // from disk: in the order of xs_pass_*
+        ldr     x9, [x9, #XS_NL]
+        cbz     x9, 17f
+        mov     x0, x22
+        mov     x1, x25
+        bl      mx_order
+        mov     x28, x0
+        bl      .Lml_xopen
+17:     str     x0, [sp, #ML_XS]
+        mov     x24, #0                         // (its position)
+        mov     x26, #0                         // expert e
 .Lml_exp:
-        cmp     x26, x23
+        ldr     x9, [sp, #ML_XS]
+        cbz     x9, 14f
+        cmp     x24, x9
+        b.hs    .Lml_end
+        mov     x0, x24
+        bl      xs_pass_expert
+        mov     x26, x0
+        b       13f
+14:     cmp     x26, x23
         b.hs    .Lml_end
         ldr     x9, [sp, #ML_GX]                // with the GPU: the experts of this
         cbz     x9, 13f                         // pass only (gx_sel[e] = 0 the first,
@@ -1423,7 +1485,14 @@ moe_layer_batch:
         add     x0, x0, x1
         ldr     x1, [x19, #CTX_MMAP_BASE]
         add     x0, x0, x1
-        ldr     x1, [x19, #CTX_BUF_BGU]
+        ldr     x9, [sp, #ML_XS]
+        cbz     x9, 15f
+        mov     x9, x26
+        bl      xs_gu
+        ADR_L   x10, g_mm_delta                 // (fb_mm adds it)
+        ldr     x10, [x10]
+        sub     x0, x9, x10
+15:     ldr     x1, [x19, #CTX_BUF_BGU]
         ldr     x2, [x19, #CTX_EXP_DIM]
         lsl     x2, x2, #1
         ldr     x3, [x19, #CTX_DIM]
@@ -1451,7 +1520,14 @@ moe_layer_batch:
         add     x0, x0, x1
         ldr     x1, [x19, #CTX_MMAP_BASE]
         add     x0, x0, x1
-        ldr     x1, [x19, #CTX_BUF_BQKV]
+        ldr     x9, [sp, #ML_XS]
+        cbz     x9, 16f
+        mov     x9, x26
+        bl      xs_dn
+        ADR_L   x10, g_mm_delta
+        ldr     x10, [x10]
+        sub     x0, x9, x10
+16:     ldr     x1, [x19, #CTX_BUF_BQKV]
         ldr     x2, [x19, #CTX_DIM]
         ldr     x3, [x19, #CTX_EXP_DIM]
         mov     x4, #6
@@ -1471,6 +1547,12 @@ moe_layer_batch:
         b       .Lml_group
 .Lml_next:
         add     x26, x26, #1
+        ldr     x9, [sp, #ML_XS]
+        cbz     x9, .Lml_exp
+        mov     x0, x24                         // from disk: it may go now
+        add     x24, x24, #1
+        mov     x1, x24
+        bl      xs_pass_done
         b       .Lml_exp
 .Lml_end:
         ldr     x9, [sp, #ML_GX]                // the GPU's experts: their rows of
@@ -1498,6 +1580,14 @@ moe_layer_batch:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #ML_SZ
         ret
+.Lml_xopen:                                     // xs_pass_open for the x28 experts of
+        mov     x0, x20                         // mx_ord and layer x20's lists
+        ADR_L   x1, mx_ord
+        mov     x2, x28
+        mov     x3, x21
+        mov     x4, x22
+        mov     x5, x25
+        b       xs_pass_open
 
 // The experts of a short prompt (moe_layer_batch), an expert an item of one job
 // of the pool: moe_exp_item runs gate/up, SwiGLU and down of an expert for all
@@ -1736,6 +1826,9 @@ moe_exp_item:
         mov     x29, sp
         ADR_L   x19, g_ctx
         ADR_L   x20, mx_st
+        ADR_L   x9, xs_st                       // (from disk: the job's first position)
+        ldr     x9, [x9, #XS_BASE]
+        add     x0, x0, x9
         ADR_L   x9, mx_ord
         ldr     w9, [x9, x0, lsl #2]            // e
         ldr     x10, [x20, #MX_START]
@@ -1750,6 +1843,16 @@ moe_exp_item:
         ldp     x10, x11, [x20, #MX_DNW]
         madd    x10, x9, x11, x10
         str     x10, [x29, #MXS_DN]
+        ADR_L   x10, xs_st                      // from disk: its slot's, once read
+        ldr     x10, [x10, #XS_ACT]
+        cbz     x10, 9f
+        mov     x22, x9
+        bl      xs_gu
+        mov     x23, x9
+        mov     x9, x22
+        bl      xs_dn
+        str     x9, [x29, #MXS_DN]
+9:
         ldr     x9, [x19, #CTX_EXP_DIM]         // the frame: MX_G rows of gate and
         add     x10, x9, x9, lsr #2             // up, of x for down with its zip
         add     x10, x10, x9, lsl #3
@@ -2186,14 +2289,22 @@ moe_gu_item:
         ldr     x10, [x9, #MG_CPE]
         udiv    x11, x0, x10                    // j
         msub    x12, x11, x10, x0               // chunk
-        ldr     x13, [x9, #MG_CHUNK]
+        add     x15, x9, #MG_W
+        ldr     x0, [x15, x11, lsl #3]
+        ADR_L   x15, xs_st                      // from disk: the j-th in the order of
+        ldr     x15, [x15, #XS_ACT]             // xs_need
+        cbz     x15, 1f
+        mov     x9, x11
+        bl      xs_gu_at
+        mov     x0, x9
+        mov     x11, x10
+        ADR_L   x9, mg
+1:      ldr     x13, [x9, #MG_CHUNK]
         mul     x3, x12, x13                    // r0
         add     x4, x3, x13
         ldr     x14, [x9, #MG_ROWS]
         cmp     x4, x14
         csel    x4, x4, x14, lo                 // r1
-        add     x15, x9, #MG_W
-        ldr     x0, [x15, x11, lsl #3]
         ldr     x1, [x9, #MG_OUT]
         mul     x16, x11, x14
         add     x1, x1, x16, lsl #2             // slot j of buf_gate
@@ -2250,13 +2361,21 @@ moe_down_item:
         ldr     x10, [x9, #MG_CPE]
         udiv    x11, x0, x10                    // j
         msub    x12, x11, x10, x0               // chunk
-        ldr     x13, [x9, #MG_CHUNK]
+        ldr     x0, [x9, x11, lsl #3]           // MG_W: expert j's down
+        ADR_L   x15, xs_st                      // from disk: as moe_gu_item
+        ldr     x15, [x15, #XS_ACT]
+        cbz     x15, 1f
+        mov     x9, x11
+        bl      xs_dn_at
+        mov     x0, x9
+        mov     x11, x10
+        ADR_L   x9, md
+1:      ldr     x13, [x9, #MG_CHUNK]
         mul     x3, x12, x13                    // r0
         add     x4, x3, x13
         ldr     x16, [x9, #MG_ROWS]
         cmp     x4, x16
         csel    x4, x4, x16, lo                 // r1
-        ldr     x0, [x9, x11, lsl #3]           // MG_W: expert j's down
         ldr     x1, [x9, #MG_OUT]
         mul     x16, x11, x16
         add     x1, x1, x16, lsl #2             // output j
