@@ -66,6 +66,8 @@
         .equ O_DIRECT,  0x10000
         .equ SYS_nanosleep, 101
         .equ SYS_fadvise64, 223
+        .equ SYS_preadv2, 286
+        .equ RWF_NOWAIT, 8
         .equ POSIX_FADV_RANDOM, 1
         .equ XS_WARM,   (1 << 20)               // xs_warm's request
         .equ XS_SLACK,  50000000                // ns of delay that xs_pace makes up for
@@ -594,9 +596,10 @@ xs_pread:
 
 // void xs_warm(const char *path x0): with --load-rate the whole file into the
 // page cache, front to back, XS_WARM bytes at a time and without reads ahead.
+// What is there already takes no time of the pace (RWF_NOWAIT gives only that).
 // Nothing for path 0; a file that cannot be read is left to the one who maps it.
 xs_warm:
-        stp     x29, x30, [sp, #-48]!
+        stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
         str     x21, [sp, #32]
         ADR_L   x9, xs_opt_rate
@@ -616,7 +619,20 @@ xs_warm:
         b.hi    8f
         mov     x20, x0
         mov     x21, #0                         // the offset
-1:      mov     x0, x19
+1:      mov     x9, #XS_WARM
+        stp     x20, x9, [sp, #40]              // iovec
+        mov     x0, x19
+        add     x1, sp, #40
+        mov     x2, #1
+        mov     x3, x21
+        mov     x4, #0
+        mov     x5, #RWF_NOWAIT
+        SYSCALL SYS_preadv2
+        cmp     x0, #0
+        b.le    3f                              // not there (or no such call)
+        add     x21, x21, x0
+        b       1b
+3:      mov     x0, x19
         mov     x1, x20
         mov     x2, #XS_WARM
         mov     x3, x21
@@ -633,7 +649,7 @@ xs_warm:
         bl      sys_close
 9:      ldr     x21, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #48
+        ldp     x29, x30, [sp], #64
         ret
 
 // void xs_pace(uint64 bytes x0): waits until so many bytes, just read, have

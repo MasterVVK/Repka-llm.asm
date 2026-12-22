@@ -1,0 +1,66 @@
+#!/bin/bash
+# xsfwin.sh: a window on the Repka Pi 5: the whole Qwen4 answers from its files on two disks (docs/DESIGN.ru.md). Its
+# tokens and the logits after each prompt must be those of the same files on a board that holds them all in memory.
+# Run as root: nohup bash xsfwin.sh > nohup.out 2>&1 &
+#
+# window.conf says what is where and what is run:
+#   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them
+#   PLE               the n-gram table
+#   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has
+#   ASK               the prompts and what has to come out (ask.py)
+#   XSMEM KEEP        MiB for experts; how many of them stay in memory
+#   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
+#   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
+# Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
+# MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
+# res-DATE-TIME/. No service, frequency or setting is touched. Guards: any sensor at 85 C, MemAvailable below 1.5 GiB,
+# new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time limits.
+# Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 5 memory, 6 temperature,
+# 7 time, 129 / 130 / 143 stopped by HUP / INT / TERM.
+export LC_ALL=C LANGUAGE=C
+HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
+cd "$HERE" || exit 2
+
+A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
+MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
+MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900
+RUNS=()
+. ./window.conf || exit 2
+if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
+DISKS="nvme0n1 mmcblk0"
+OUT=$HERE/res-$(date -u +%Y%m%d-%H%M%S)
+mkdir "$OUT" || exit 2
+LOG=$OUT/window.log
+. ./guard.sh || exit 2
+traps
+
+say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
+can_start python3
+as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}"
+on_disk "$MNT0" "$DEV0"
+on_disk "$MNT1" "$DEV1"
+[ ${#RUNS[@]} -gt 0 ] || quit 2 "window.conf has no RUNS"
+set -- $SIZES
+while [ $# -ge 2 ]; do
+  b=$(stat -L -c %s "$2" 2>/dev/null)
+  [ "$b" = "$1" ] || quit 2 "$2: ${b:-no file}, not $1 bytes: not started"
+  shift 2
+done
+say "the files have the sizes of window.conf"
+echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
+keeper & KEEPER=$!
+
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG=
+for r in "${RUNS[@]}"; do
+  declare -n more="run_$r"
+  # (a wrong answer ends the run with rc 1, and the others are still worth their time)
+  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - \
+    python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --xs "$XS0" --xs2 "$XS1" --ple "$PLE" -t $THREADS -c $CTX \
+    --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
+  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
+done
+say "-- what came out"
+for r in "${RUNS[@]}"; do grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
+[ -z "$WRONG" ] || quit 1 "not as they have to be:$WRONG"
+say "every answer is that of the board with 32 GB"
