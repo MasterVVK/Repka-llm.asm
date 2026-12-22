@@ -449,7 +449,7 @@
         .equ XS_PINS,   120             // u32 [keys]: the pinned ones, then their count
         .equ XS_NPIN,   128
         .equ XS_ORDER,  136             // u32 [keys]: by popularity
-        .equ XS_SEEN,   144             // u8 [keys]: 1: read before
+        .equ XS_SEEN,   144             // u8 [keys]: bit 0: read before, 1: stays in memory
         .equ XS_KEYOF,  152             // u32 [slots]
         .equ XS_SPIN,   160             // ticks an idle I/O thread spins
         .equ XS_CHECK,  168
@@ -466,6 +466,7 @@
         .equ XS_CNT,    248             // u64 [2]: experts named, read, in generation
         .equ XS_CNTP,   264             // the same for prompts
         .equ XS_TOLD,   280             // u64 bytes read that a report has counted
+        .equ XS_KEEP,   288             // the most popular experts that stay in memory
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
         .equ XS_STSZ,   384
 

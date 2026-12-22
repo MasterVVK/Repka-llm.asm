@@ -24,6 +24,8 @@
 // - A slot that a job uses or a read fills is pinned: its expert's xs_rm is
 //   +inf, which no search for the lowest score returns. The pins of a layer go
 //   when the next one names its experts, with no job running.
+// - The --xs-keep most popular experts keep their slots for good. With just
+//   these on a slow second disk it is read at the start only.
 // ============================================================================
         .include "constants.s"
 
@@ -108,7 +110,7 @@
         .text
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run
-        .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_parse_cpus
+        .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_parse_cpus
 
 // void xs_open(void): for a model whose experts are in store files: the files
 // of --xs and --xs2 checked against it, memory for --xs-mem MiB of experts, the
@@ -224,6 +226,17 @@ xs_open:
         b.hs    15f
         XSERR   xs_m_small
 15:     str     x26, [x19, #XS_SLOTS]
+        ADR_L   x10, xs_opt_keep                // besides those that stay, unless all
+        ldr     x10, [x10]                      // experts have a slot
+        cmp     x10, x25
+        csel    x10, x10, x25, lo
+        str     x10, [x19, #XS_KEEP]
+        add     x9, x9, x10
+        cmp     x9, x26
+        ccmp    x26, x25, #2, hi                // (#2: as if all had one)
+        b.hs    151f
+        XSERR   xs_m_keep
+151:
         lsr     x9, x26, #2                     // read ahead: a quarter of them
         mov     x10, #XS_WIN
         cmp     x9, x10
@@ -746,7 +759,7 @@ xs_pin:
         ret
 
 // void xs_unpin(void): the pinned experts may lose their slots, unless they
-// have already (a prompt's). Leaf, x9-x15.
+// have already (a prompt's) or stay (--xs-keep). Leaf, x9-x15.
 xs_unpin:
         ADR_L   x9, xs_st
         ldp     x10, x11, [x9, #XS_PINS]
@@ -754,9 +767,12 @@ xs_unpin:
         cbz     x11, 2f
         ldr     x12, [x9, #XS_WHERE]
         ldr     x13, [x9, #XS_RM]
+        ldr     x9, [x9, #XS_SEEN]
 1:      ldr     w14, [x10], #4
         ldr     w15, [x12, x14, lsl #2]
         cbz     w15, 3f
+        ldrb    w15, [x9, x14]
+        tbnz    w15, #1, 3f                     // (it stays)
         str     wzr, [x13, x14, lsl #2]
 3:      subs    x11, x11, #1
         b.ne    1b
@@ -803,9 +819,9 @@ xs_load:
         cbnz    x13, 3f                         // first read, 1: never, 2: always
         ldr     x14, [x19, #XS_SEEN]
         ldrb    w13, [x14, x20]
-        mov     w15, #1
+        orr     w15, w13, #1
         strb    w15, [x14, x20]
-        eor     w13, w13, #1
+        bic     w13, w15, w13                   // (bit 0 alone can be new)
         b       4f
 3:      lsr     x13, x13, #1
 4:      mov     x10, #0                         // gate/up, then down: x17 bytes to x23
@@ -946,7 +962,13 @@ xs_fill:
         mov     x22, #0
 7:      ldr     w0, [x21, x22, lsl #2]
         sub     w0, w0, #1
-        bl      xs_load
+        ldr     x9, [x19, #XS_KEEP]
+        cmp     x22, x9
+        b.hs    71f
+        ldr     x9, [x19, #XS_SEEN]             // it stays
+        mov     w10, #2
+        strb    w10, [x9, x0]
+71:     bl      xs_load
         add     x22, x22, #1
         cmp     x22, x23
         b.lo    7b
@@ -994,8 +1016,18 @@ xs_fill:
         fdiv    d0, d0, d1
         mov     x0, #2
         bl      write_f64_2dp
+        ldr     x20, [x19, #XS_KEEP]
+        cbz     x20, 8f
         mov     x0, #2
-        ADR_L   x1, xs_m_f5
+        ADR_L   x1, xs_m_f6
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x20
+        bl      write_u64
+        ADR_L   x1, xs_m_f7
+        b       81f
+8:      ADR_L   x1, xs_m_f5
+81:     mov     x0, #2
         bl      write_cstr
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -1308,14 +1340,15 @@ xs_pass_ahead:
         ret
 
 // void xs_pass_done(uint64 a x0, uint64 b x1): the pass's experts at positions
-// a .. b - 1 have run: they may lose their slots; the score of each is its last
-// token's. Leaf, x0-x17.
+// a .. b - 1 have run: they may lose their slots, but for those that stay; the
+// score of each is its last token's. Leaf, x0-x17.
 xs_pass_done:
         ADR_L   x9, xs_st
         ldr     x10, [x9, #XS_PORD]
         ldr     x11, [x9, #XS_PKEY]
         ldp     x12, x13, [x9, #XS_PSTART]
         ldp     x14, x15, [x9, #XS_SC]          // scores, rm
+        ldr     x16, [x9, #XS_SEEN]
         ldr     s1, [x9, #XS_PNOW]
 1:      cmp     x0, x1
         b.hs    2f
@@ -1330,8 +1363,10 @@ xs_pass_done:
         fadd    s0, s0, s1
         add     w2, w2, w11
         str     s0, [x14, x2, lsl #2]
+        ldrb    w3, [x16, x2]
+        tbnz    w3, #1, 3f                      // (it stays)
         str     wzr, [x15, x2, lsl #2]
-        add     x0, x0, #1
+3:      add     x0, x0, #1
         b       1b
 2:      ret
 
@@ -1476,6 +1511,7 @@ xs_m_none: .asciz "[asm-llm] this model's experts are in store files: give them 
 xs_m_types: .asciz "[asm-llm] --xs: experts of these types or sizes cannot be read from a store\n"
 xs_m_missing: .asciz "[asm-llm] --xs: some experts are in none of the store files given\n"
 xs_m_small: .asciz "[asm-llm] --xs-mem is too small for the experts of one pass\n"
+xs_m_keep: .asciz "[asm-llm] --xs-keep: --xs-mem leaves too few slots for the other experts\n"
 xs_m_nomem: .asciz "[asm-llm] --xs-mem: no memory for the experts\n"
 xs_m_thread: .asciz "[asm-llm] --xs: cannot start the I/O threads\n"
 xs_m_open: .asciz "[asm-llm] --xs: cannot open a store file\n"
@@ -1487,6 +1523,8 @@ xs_m_f2: .asciz " of "
 xs_m_f3: .asciz " in memory, "
 xs_m_f4: .asciz " MiB, read in "
 xs_m_f5: .asciz " ms\n"
+xs_m_f6: .asciz " ms, "
+xs_m_f7: .asciz " of them stay\n"
 xs_m_r1: .asciz "[asm-llm] experts: read "
 xs_m_r2: .asciz " of "
 xs_m_r3: .asciz " for the prompt, "
@@ -1505,6 +1543,7 @@ xs_opt_mem: .skip 8                                 // --xs-mem, MiB (0: XS_MEM_
 xs_opt_cpus: .skip 8                                // --xs-cpus, a mask (0: those the pool leaves)
 xs_opt_thr: .skip 8                             // --xs-threads, a disk (0: XS_THR_DEF)
 xs_opt_check: .skip 8                               // --xs-check: 0 first read, 1 never, 2 always
+xs_opt_keep: .skip 8                            // --xs-keep: the experts that stay in memory
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
 xs_late: .skip XS_NMAX * 4

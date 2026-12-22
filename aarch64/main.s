@@ -218,6 +218,7 @@ _start:
         FLAG    flg_xscpus, .Lopt_xscpus
         FLAG    flg_xsthr, .Lopt_xsthr
         FLAG    flg_xscheck, .Lopt_xscheck
+        FLAG    flg_xskeep, .Lopt_xskeep
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -419,7 +420,7 @@ _start:
         ADR_L   x1, xs_path
         str     x0, [x1, #8]
         b       .Lnext
-        .irp    o, mem, thr, check
+        .irp    o, mem, thr, check, keep
 .Lopt_xs\o: NEXT_ARG x0
         bl      parse_u64
         ADR_L   x1, xs_opt_\o
@@ -2809,6 +2810,7 @@ flg_xsmem: .asciz "--xs-mem"
 flg_xscpus: .asciz "--xs-cpus"
 flg_xsthr: .asciz "--xs-threads"
 flg_xscheck: .asciz "--xs-check"
+flg_xskeep: .asciz "--xs-keep"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
@@ -2938,6 +2940,8 @@ msg_usage:
         .ascii "  --xs-mem <MiB>       With --xs: memory for experts (default 8192)\n"
         .ascii "  --xs-cpus <list>     With --xs: the CPUs of the threads that read them (0-3 or 0,1; default: all that the\n"
         .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
+        .ascii "  --xs-keep <n>        With --xs: the n most popular experts stay in memory (default 0), for a slow second disk\n"
+        .ascii "                       that holds just these\n"
         .ascii "  --xs-check <n>       With --xs: an expert's rows compared with their CRC-32: 0 the first time they are read\n"
         .ascii "                       (default), 1 never, 2 always\n"
         .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
