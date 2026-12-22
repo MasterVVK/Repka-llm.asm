@@ -13,3 +13,9 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+*.xs0
+*.xs1
+*.xsr
+*.mtp
+*.apq3
+*.ovl
