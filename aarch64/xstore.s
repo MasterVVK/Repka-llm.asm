@@ -43,8 +43,9 @@
         .equ XE_SHIFT,  4
 
         .equ XS_DEVS,   2
+        .ifndef XS_RING
         .equ XS_RING,   4096                    // requests of a disk's ring (a power of 2)
-        .equ XS_RINGMAX, (XS_RING - 2)
+        .endif
         .equ XS_MEM_DEF, 8192                   // --xs-mem's default, MiB
         .equ XS_THR_DEF, 2                      // --xs-threads' default, a disk
         .equ XS_THR_MAX, 8
@@ -64,6 +65,7 @@
         .equ XR_LEN,    24                      // u32
         .equ XR_CRC,    28                      // u32
         .equ XR_CHK,    32                      // u32 1: compare the CRC-32
+        .equ XR_BUSY,   36                      // u32 1: made and not finished yet
         .equ XR_SHIFT,  6
 
         // a disk; the words the threads write apart from each other
@@ -597,9 +599,13 @@ xs_io_main:
         add     x25, x9, x10, lsl #XR_SHIFT
         ldp     x26, x3, [x25, #XR_DST]         // where to, the offset
         ldp     w27, w28, [x25, #XR_LEN]        // bytes, their CRC-32
-        .ifdef  XS_TEST_DELAY                   // tests: a disk so many ms slower
-        str     x3, [sp, #8]
-        mov     x9, #(XS_TEST_DELAY * 1000)
+        .ifdef  XS_TEST_DELAY                   // tests: a disk so many ms slower,
+        str     x3, [sp, #8]                    // or only one request of XS_TEST_ONE
+        .ifdef  XS_TEST_ONE
+        and     x10, x12, #(XS_TEST_ONE - 1)
+        cbnz    x10, 55f
+        .endif
+        ldr     x9, =(XS_TEST_DELAY * 1000)
         mov     x10, #1000
         mul     x10, x9, x10
         stp     xzr, x10, [sp, #-16]!           // timespec
@@ -607,7 +613,7 @@ xs_io_main:
         mov     x1, #0
         SYSCALL SYS_nanosleep
         add     sp, sp, #16
-        ldr     x3, [sp, #8]
+55:     ldr     x3, [sp, #8]
         .endif
         ldr     w0, [x20, #XD_FD]
         mov     x1, x26
@@ -626,10 +632,12 @@ xs_io_main:
 7:      ldr     x9, [x25, #XR_FLAG]
         mov     w10, #1
         stlr    w10, [x9]                       // after the rows; wakes a WFE on it
+        add     x9, x25, #XR_BUSY               // the entry may be written again
+        stlr    wzr, [x9]
         add     x9, x20, #XD_BYTES
         ldadd   x27, x10, [x9]
         mov     x10, #1
-        ldaddl  x10, x11, [x23]                 // the entry may be written again
+        ldaddl  x10, x11, [x23]
         b       4b
 8:      mrs     x25, cntvct_el0
 9:      ldaxr   w9, [x21]
@@ -791,35 +799,31 @@ xs_load:
         b       6f
 5:      lsr     x13, x13, #1
 6:      ldr     x14, [x24, #XD_HEAD]
-        add     x16, x24, #XD_DONE
-7:      ldar    x15, [x16]                      // room for two
-        sub     x15, x14, x15
-        cmp     x15, #XS_RINGMAX
-        b.ls    8f
-        yield
-        b       7b
-8:      ldr     x16, [x24, #XD_RINGP]
-        and     x15, x14, #(XS_RING - 1)
-        add     x15, x16, x15, lsl #XR_SHIFT
-        stp     x23, x11, [x15, #XR_DST]
-        str     x22, [x15, #XR_FLAG]
         ldr     w18, [x9, #XE_CGU]
-        stp     w17, w18, [x15, #XR_LEN]
-        str     w13, [x15, #XR_CHK]
-        add     x14, x14, #1
+        ldr     w9, [x9, #XE_CDN]
+        mov     x10, #2                         // gate/up, then down
+7:      ldr     x16, [x24, #XD_RINGP]
         and     x15, x14, #(XS_RING - 1)
         add     x15, x16, x15, lsl #XR_SHIFT
+        add     x16, x15, #XR_BUSY
+71:     ldar    w0, [x16]                       // the ring is full: until this one's
+        cbz     w0, 8f                          // request of a round ago is finished
+        yield
+        b       71b
+8:      stp     x23, x11, [x15, #XR_DST]
+        str     x22, [x15, #XR_FLAG]
+        stp     w17, w18, [x15, #XR_LEN]
+        mov     w0, #1
+        stp     w13, w0, [x15, #XR_CHK]
+        add     x14, x14, #1
+        stlr    x14, [x24]                      // XD_HEAD: after the request
         add     x23, x23, x17
         add     x11, x11, x17
-        stp     x23, x11, [x15, #XR_DST]
         add     x22, x22, #4
-        str     x22, [x15, #XR_FLAG]
         sub     x17, x12, x17
-        ldr     w18, [x9, #XE_CDN]
-        stp     w17, w18, [x15, #XR_LEN]
-        str     w13, [x15, #XR_CHK]
-        add     x14, x14, #1
-        stlr    x14, [x24]                      // XD_HEAD: after the requests
+        mov     w18, w9
+        subs    x10, x10, #1
+        b.ne    7b
         add     x9, x24, #XD_KICK
         mov     w10, #1
         ldaddal w10, w11, [x9]
