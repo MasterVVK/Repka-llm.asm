@@ -921,6 +921,10 @@ xs_fill:
         bl      xs_drain
         bl      xs_unpin
         fmov    s0, #1.0
+        .ifdef  XS_TEST_NOW                     // tests: so many tokens later
+        ldr     w9, =XS_TEST_NOW
+        ucvtf   s0, w9
+        .endif
         str     s0, [x19, #XS_NOW]
         bl      sys_clock_ns
         sub     x24, x0, x24
@@ -982,6 +986,7 @@ xs_need:
         mov     x21, x1
         mov     x22, x2
         cbnz    x0, 2f                          // a new pass
+        bl      xs_rebase
         ldr     s0, [x19, #XS_NOW]
         fmov    s1, #1.0
         fadd    s0, s0, s1
@@ -1060,6 +1065,36 @@ xs_need:
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
         ret
+
+// xs_rebase(x19 = xs_st): the clock, a f32 that counts tokens, set back from
+// XS_CLOCK_MAX to XS_CLOCK_LOW with all scores, so that it stays exact. The
+// order of the scores stays but for uses XS_CLOCK_LOW tokens ago or more. Keeps
+// x0-x3; x9-x11, v0-v2.
+        .ifndef XS_CLOCK_MAX
+        .equ XS_CLOCK_MAX, (1 << 22)
+        .endif
+        .equ XS_CLOCK_LOW, 65536
+xs_rebase:
+        ldr     s0, [x19, #XS_NOW]
+        ldr     w9, =XS_CLOCK_MAX
+        ucvtf   s1, w9
+        fcmp    s0, s1
+        b.lt    2f
+        mov     w9, #XS_CLOCK_LOW
+        ucvtf   s1, w9
+        fsub    s2, s0, s1                      // back by this
+        str     s1, [x19, #XS_NOW]
+        dup     v2.4s, v2.s[0]
+        movi    v1.4s, #0
+        ldr     x10, [x19, #XS_SC]
+        ldr     x11, [x19, #XS_KEYS]
+1:      ldr     q0, [x10]
+        fsub    v0.4s, v0.4s, v2.4s
+        fmax    v0.4s, v0.4s, v1.4s
+        str     q0, [x10], #16
+        subs    x11, x11, #4
+        b.hi    1b
+2:      ret
 
 // xs_layer(l x0): XS_ACT, XS_ROW of layer l; x20 = its first key, x19 = xs_st.
 // Leaf, x9, x10.
@@ -1153,7 +1188,8 @@ xs_pass_open:
         str     x1, [x19, #XS_PORD]
         str     x2, [x19, #XS_PM]
         cbnz    x0, 2f                          // the prompt's tokens as passes of
-        ldr     s0, [x19, #XS_NOW]              // their own: XS_PNOW + 1 ..
+        bl      xs_rebase                       // their own: XS_PNOW + 1 ..
+        ldr     s0, [x19, #XS_NOW]
         str     s0, [x19, #XS_PNOW]
         ucvtf   s1, x3
         fadd    s0, s0, s1
