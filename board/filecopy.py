@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Whole files from one board to another without hurry; for board/xspwin.sh (KIND=files):
+
+  python3 -I filecopy.py LIST send RATE        where the files are: their bytes, one after the other, to the standard
+                                               output, RATE MB/s at most
+  python3 -I filecopy.py LIST recv DIR         from the standard input to DIR/NAME.part
+  python3 -I filecopy.py LIST check DIR RATE   each DIR/NAME.part read back from the disk; if all are right they get
+                                               their NAMEs. RATE 0: no limit
+
+LIST has a line for each file: NAME BYTES ALGORITHM SUM PATH, with NAME here, PATH there and hashlib's ALGORITHM. The
+sum is compared three times: of what the one board has read, of what has come over, of what the other's disk gives
+back. Both disks are asked for one MiB at a time, past the page cache. Nothing that exists is written over. Standard
+library alone. Exit code 1: something is not as the list says.
+"""
+import errno, hashlib, mmap, os, sys, time
+
+PAGE, BLOCK, SLACK = 4096, 1 << 20, 0.25
+
+
+def die(text):
+    print(text, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def listed(path):
+    files = []
+    for line in open(path, encoding="utf-8"):
+        if line.strip() and not line.startswith("#"):
+            name, size, algorithm, digest, source = line.split(None, 4)
+            if "/" in name or name in (".", "..") or int(size) <= 0:
+                die(f"{path}: a wrong line: {line.strip()}")
+            files.append((name, int(size), algorithm, digest.lower(), source.strip()))
+    return files or die(f"{path}: no files")
+
+
+class Pace:
+    """RATE MB/s at most; a delay is made up for by SLACK seconds"""
+    def __init__(self, rate):
+        self.rate, self.due = rate * 1e6, time.monotonic()
+
+    def __call__(self, size):
+        if self.rate:
+            now = time.monotonic()
+            self.due = max(self.due, now - SLACK) + size / self.rate
+            if self.due > now:
+                time.sleep(self.due - now)
+
+
+def direct(path, flags, mode=0o600):
+    try:
+        return os.open(path, flags | os.O_DIRECT, mode)
+    except OSError as e:                        # (a tmpfs has none)
+        if e.errno != errno.EINVAL:
+            raise
+        return os.open(path, flags & ~os.O_EXCL, mode)
+
+
+def blocks(path, size, rate):
+    """the file's bytes as views of one buffer"""
+    fd, pace, buf = direct(path, os.O_RDONLY), Pace(rate), mmap.mmap(-1, BLOCK)
+    if os.fstat(fd).st_size != size:
+        die(f"{path}: {os.fstat(fd).st_size} bytes, not {size}")
+    view = memoryview(buf)
+    for at in range(0, size, BLOCK):
+        want, got = min(BLOCK, size - at), 0
+        while got < want:
+            k = os.preadv(fd, [view[got:]], at + got)
+            if k <= 0 or (k % PAGE and got + k < want):
+                die(f"{path}: ends at {at + got + max(k, 0)}")
+            got += k
+        pace(want)
+        yield view[:want]
+    os.close(fd)
+
+
+def compare(what, h, digest):
+    if h.hexdigest() != digest:
+        die(f"{what}: {h.name} {h.hexdigest()}, not {digest}")
+
+
+def send(files, rate):
+    for name, size, algorithm, digest, source in files:
+        h = hashlib.new(algorithm)
+        for b in blocks(source, size, rate):
+            h.update(b)
+            while b:
+                b = b[os.write(1, b):]
+        compare(source, h, digest)
+        print(f"{name}: sent, {algorithm} as in the list", file=sys.stderr, flush=True)
+
+
+def recv(files, where):
+    if any(os.path.lexists(os.path.join(where, n + e)) for n, *_ in files for e in ("", ".part")):
+        die(f"{where}: some of the files exist already")
+    buf = mmap.mmap(-1, BLOCK)
+    view, told = memoryview(buf), time.monotonic()
+    for name, size, algorithm, digest, _ in files:
+        part = os.path.join(where, name + ".part")
+        fd, h = direct(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL), hashlib.new(algorithm)
+        os.posix_fallocate(fd, 0, -(-size // PAGE) * PAGE)
+        for at in range(0, size, BLOCK):
+            want, got = min(BLOCK, size - at), 0
+            while got < want:
+                k = sys.stdin.buffer.readinto(view[got:want])
+                if not k:
+                    die(f"{name}: the stream ends at {at + got} of {size}")
+                got += k
+            h.update(view[:want])
+            whole = -(-want // PAGE) * PAGE
+            view[want:whole] = bytes(whole - want)
+            if os.pwrite(fd, view[:whole], at) != whole:
+                die(f"{part}: a short write at {at}")
+            if time.monotonic() - told >= 5:
+                told = time.monotonic()
+                print(f"{name}: {(at + want) / 1e6:.0f} of {size / 1e6:.0f} MB", flush=True)
+        os.ftruncate(fd, size)
+        os.fsync(fd)
+        os.close(fd)
+        compare(f"{name} as it came", h, digest)
+        print(f"{name}: written, {size} bytes, {algorithm} as in the list", flush=True)
+    if sys.stdin.buffer.read(1):
+        die("the stream goes on after the last file")
+
+
+def check(files, where, rate):
+    for name, size, algorithm, digest, _ in files:
+        h, t = hashlib.new(algorithm), time.monotonic()
+        for b in blocks(os.path.join(where, name + ".part"), size, rate):
+            h.update(b)
+        compare(f"{name} from the disk", h, digest)
+        print(f"{name}: read back, {algorithm} as in the list, {size / 1e6 / (time.monotonic() - t):.0f} MB/s", flush=True)
+    for name, *_ in files:                      # (link does not write over a file, rename would)
+        part = os.path.join(where, name + ".part")
+        os.link(part, part[:-5])
+        os.unlink(part)
+    fd = os.open(where, os.O_RDONLY)
+    os.fsync(fd)
+
+
+if __name__ == "__main__":
+    files, what, n = listed(sys.argv[1]), sys.argv[2], sys.argv[3:]
+    if what == "send":
+        try:
+            send(files, float(n[0]))
+        except BrokenPipeError:
+            die("the other side has gone")
+    elif what == "recv":
+        recv(files, n[0])
+    else:
+        check(files, n[0], float(n[1]))
