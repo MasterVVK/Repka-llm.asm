@@ -467,6 +467,7 @@
         .equ XS_CNTP,   264             // the same for prompts
         .equ XS_TOLD,   280             // u64 bytes read that a report has counted
         .equ XS_KEEP,   288             // the most popular experts that stay in memory
+        .equ XS_LIM,    296             // a prompt: the keys up to its layer's last one, 0: no prompt
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
         .equ XS_STSZ,   384
 

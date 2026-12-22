@@ -61,6 +61,7 @@
         .equ XS_STACK,  65536
         .equ XS_NMAX,   512                     // experts named at once, at most
         .equ XS_WIN,    32                      // a prompt's experts read ahead, at most
+        .equ XS_PMIN,   16                      // tokens of a pass that is a prompt's (XS_LIM)
         .equ XS_HUGE,   (2 << 20)
         .equ MAP_HUGETLB, 0x40000
         .equ O_DIRECT,  0x10000
@@ -809,12 +810,18 @@ xs_io_main:
         b       3b
 
 // uint64 xs_victim(void) -> x0 = the expert (key) with the lowest score of
-// those that may lose their slot, the first of equal ones, or -1. Leaf, x9-x14,
-// v0-v7, v16-v20.
+// those that may lose their slot, the first of equal ones, or -1. A prompt has
+// all of its tokens in one pass over the layers: it takes the slots of the ones
+// behind it first, as those ahead will want theirs. Leaf, x9-x15, v0-v7,
+// v16-v20.
 xs_victim:
         ADR_L   x9, xs_st
-        ldp     x10, x11, [x9, #XS_SC]          // scores, rm
-        ldr     x12, [x9, #XS_KEYS]
+        ldr     x15, [x9, #XS_LIM]
+        mov     x12, x15
+        cbnz    x15, 3f
+0:      ldr     x12, [x9, #XS_KEYS]
+        mov     x15, #0
+3:      ldp     x10, x11, [x9, #XS_SC]          // scores, rm
         movz    w13, #0x7f80, lsl #16
         dup     v16.4s, w13
         mov     v17.16b, v16.16b
@@ -852,7 +859,8 @@ xs_victim:
         add     x0, x0, #1
         b       2b
 8:      ret
-9:      mov     x0, #-1
+9:      cbnz    x15, 0b                         // none there: among all
+        mov     x0, #-1
         ret
 
 // void xs_pin(uint32 key w0): the expert keeps its slot until xs_unpin. Leaf,
@@ -1185,7 +1193,8 @@ xs_need:
         fmov    s1, #1.0
         fadd    s0, s0, s1
         str     s0, [x19, #XS_NOW]
-2:      bl      xs_layer
+2:      str     xzr, [x19, #XS_LIM]
+        bl      xs_layer
         bl      xs_unpin
         mov     x23, #0                         // the ones with a slot keep it
 3:      ldr     w9, [x21, x23, lsl #2]
@@ -1388,8 +1397,15 @@ xs_pass_open:
         ucvtf   s1, x3
         fadd    s0, s0, s1
         str     s0, [x19, #XS_NOW]
-2:      bl      xs_layer
+2:      cmp     x3, #XS_PMIN
+        cset    x23, hs
+        bl      xs_layer
         str     x20, [x19, #XS_PKEY]
+        ldr     x9, [x19, #XS_NEXP]
+        add     x9, x20, x9
+        cmp     x23, #0
+        csel    x9, x9, xzr, ne
+        str     x9, [x19, #XS_LIM]
         bl      xs_unpin
         ADR_L   x24, xs_late
         mov     x23, #0                         // position
