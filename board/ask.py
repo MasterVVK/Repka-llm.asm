@@ -3,7 +3,8 @@
 after another; each answer's tokens and the logits after the prompt are compared with those written there.
 
 REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "logits_md5", "n" (tokens to ask for, else as
-many as the answer has) and "strict": false (a reference from another way of computing: what differs is only told).
+many as the answer has), "strict": false (a reference from another way of computing: what differs is only told) and
+"from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike).
 LOGITS: a file for --dump-logits, written anew by every prompt and removed at the end.
 Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine.
 """
@@ -12,7 +13,7 @@ import hashlib, json, os, struct, subprocess, sys, time
 if len(sys.argv) < 5: sys.exit(__doc__)
 REF, LOGITS, CPUS, ENGINE = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4:]
 READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
-AS_IDS = 1 << 16                                # flag of a request: its text is token IDs, u32 each
+AS_IDS, FROM0 = 1 << 16, 1 << 14                # flags of a request: its text is token IDs, u32 each; from position 0
 
 
 def say(*a): print(*a, flush=True)
@@ -30,9 +31,9 @@ def read(n):
 def u32(n): return struct.unpack(f"<{n}I", read(4 * n))
 
 
-def ask(ids, n):
+def ask(ids, n, flags):
     d = struct.pack(f"<{len(ids)}I", *ids)
-    p.stdin.write(struct.pack("<4sIII", b"REQ1", len(d), n, AS_IDS) + d)
+    p.stdin.write(struct.pack("<4sIII", b"REQ1", len(d), n, AS_IDS | flags) + d)
     p.stdin.flush()
     out, text, at = [], b"", []
     while True:
@@ -59,7 +60,7 @@ for r in REF:
     want, strict = r["answer"], r.get("strict", r.get("prompt_path", "cpu") == "cpu")
     want = want[:r.get("n", len(want))]
     if os.path.exists(LOGITS): os.remove(LOGITS)
-    got, text, at, end = ask(r["prompt"], len(want))
+    got, text, at, end = ask(r["prompt"], len(want), FROM0 if r.get("from0") else 0)
     if got is None: say(f"ask: {r['name']}: the engine refuses it, error {text}"); wrong += 1; continue
     # the stop token may be counted in the reference and is not sent by --serve
     same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))

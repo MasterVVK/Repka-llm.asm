@@ -5,7 +5,7 @@ is not right and each way to end early.
   test_xsfwin.py WORK_DIR QEMU ENGINE PLE PREFIX REF.json [CASE...]
       PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py)
 """
-import itertools, json, os, shutil, signal, sys, time
+import itertools, re, json, os, shutil, signal, sys, time
 from fakeboard import Window, run_all
 
 WORK, QEMU, ENGINE, PLE, PREFIX, REF = (os.path.abspath(p) for p in sys.argv[1:7])
@@ -45,6 +45,13 @@ CASES = {}
 def case(f): CASES[f.__name__] = f; return f
 @case
 def ok(c): c.start(); return c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as .*known", "one: ask: .* 2 of 2 as they", "plain: the eMMC was read at 0 MB/s at most; anon [0-9]+ file", "every answer is that of", "memory.max 2097152000, memory.swap.max 0"])
+@case
+def from0(c):                                   # a prompt that goes on from the last answer, and the same from position 0
+    p6 = c.ref[0]; more = dict(name="more", prompt=p6["prompt"] + p6["answer"][:3] + [1286], answer=[0, 0], strict=False)
+    c.ref = [p6, more, p6, dict(more, name="fresh", from0=True)]; c.what["RUNS"] = "(plain)"; c.start()
+    bad = c.finish(0, ["more: .*; prompt 10 tokens [(][1-9][0-9]* known[)]", "fresh: .*; prompt 10 tokens [(]0 known[)]"])
+    told = re.findall("ask: tokens (.*)", c.text())
+    return bad + ([] if len(told) == 2 and told[0] == told[1] else [f"not the same tokens: {told}"])
 @case
 def other_token(c): c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["plain: ask: p6: OTHER TOKENS from number 1 of 3", "one: ask: .* 1 of 2 as they", "not as they have to be: plain one"])
 @case
