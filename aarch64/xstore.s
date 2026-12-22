@@ -12,8 +12,9 @@
 //   for a prompt). An expert without a slot gets one, that of the expert with
 //   the lowest score, and two read requests, gate/up first.
 // - The I/O threads, on the CPUs the pool leaves (the A55), take the requests
-//   of their disk in turn, read past the page cache straight into the slot and
-//   set the part's flag.
+//   of their disk in turn, each a half of a part, read past the page cache
+//   straight into the slot, and the one that completes a part sets its flag. So
+//   two threads give a disk its full speed and still bring gate/up first.
 // - A job runs the experts that are there first; an item whose rows are still
 //   on their way waits for the flag. The order changes no result: every output
 //   has a place of its own, and they are summed in the order of choice as
@@ -63,10 +64,19 @@
         .equ XR_OFF,    8
         .equ XR_FLAG,   16
         .equ XR_LEN,    24                      // u32
-        .equ XR_CRC,    28                      // u32
-        .equ XR_CHK,    32                      // u32 1: compare the CRC-32
-        .equ XR_BUSY,   36                      // u32 1: made and not finished yet
+        .equ XR_BUSY,   28                      // u32 1: made and not finished yet
+        .equ XR_PART,   32                      // the part's rows, its bytes (u32), and
+        .equ XR_PLEN,   40                      // its CRC-32 (u32)
+        .equ XR_PCRC,   44
+        .equ XR_CHK,    48                      // u32 1: compare the CRC-32
         .equ XR_SHIFT,  6
+        .equ XS_HALVES, 2                       // the requests of a part
+
+        // a slot's state (XS_FLAGS)
+        .equ XF_GU,     0                       // u32 1: the gate/up rows are there
+        .equ XF_DN,     4                       // u32 the down rows
+        .equ XF_GOT,    8                       // u32 [2]: the finished requests of each
+        .equ XF_SHIFT,  4
 
         // a disk; the words the threads write apart from each other
         .equ XD_HEAD,   0                       // u64 requests made (the main thread)
@@ -155,11 +165,11 @@ xs_open:
         ldr     x9, [x20, #CTX_DIM]
         madd    x24, x0, x9, x23                // of an expert
         mov     x9, #XS_NMAX
-        tst     x23, #4095                      // reads past the page cache
+        tst     x23, #(XS_HALVES * 4096 - 1)    // reads past the page cache
         ccmp    x22, x9, #2, eq
         b.ls    7f
         XSERR   xs_m_types
-7:      tst     x24, #4095
+7:      tst     x24, #(XS_HALVES * 4096 - 1)
         b.eq    8f
         XSERR   xs_m_types
 8:      stp     x24, x23, [x19, #XS_EB]
@@ -244,12 +254,12 @@ xs_open:
         mov     x0, x28
 16:     str     x0, [x19, #XS_ARENA]
         // the tables: where, scores, rm, pins, order [keys] of 4 bytes, seen
-        // [keys], key of [slots], flags [slots][2]
+        // [keys], state [slots] of 16, key of [slots]
         add     x27, x25, #63
         and     x27, x27, #~63                  // keys in whole lines
         mov     x9, #21
         mul     x0, x27, x9
-        mov     x9, #12
+        mov     x9, #20
         madd    x0, x26, x9, x0
         add     x0, x0, #128
         bl      sys_mmap_anon
@@ -271,7 +281,7 @@ xs_open:
         str     x0, [x19, #XS_SEEN]
         add     x0, x0, x27
         str     x0, [x19, #XS_FLAGS]
-        add     x0, x0, x26, lsl #3
+        add     x0, x0, x26, lsl #XF_SHIFT
         str     x0, [x19, #XS_KEYOF]
         movz    w10, #0x7f80, lsl #16           // nobody has a slot: +inf
         mov     x9, x27
@@ -598,7 +608,7 @@ xs_io_main:
         and     x10, x10, #(XS_RING - 1)
         add     x25, x9, x10, lsl #XR_SHIFT
         ldp     x26, x3, [x25, #XR_DST]         // where to, the offset
-        ldp     w27, w28, [x25, #XR_LEN]        // bytes, their CRC-32
+        ldr     w27, [x25, #XR_LEN]             // bytes
         .ifdef  XS_TEST_DELAY                   // tests: a disk so many ms slower,
         str     x3, [sp, #8]                    // or only one request of XS_TEST_ONE
         .ifdef  XS_TEST_ONE
@@ -621,18 +631,23 @@ xs_io_main:
         bl      xs_pread
         cbz     x0, 6f
         XSERR   xs_m_read
-6:      ldr     w9, [x25, #XR_CHK]
+6:      ldr     x26, [x25, #XR_FLAG]
+        add     x9, x26, #XF_GOT
+        mov     w10, #1
+        ldaddal w10, w11, [x9]
+        cmp     w11, #(XS_HALVES - 1)
+        b.lo    71f                             // the other half is still on its way
+        ldr     w9, [x25, #XR_CHK]
         cbz     w9, 7f
-        mov     x0, x26
-        mov     x1, x27
+        ldr     x0, [x25, #XR_PART]
+        ldp     w1, w28, [x25, #XR_PLEN]
         bl      xs_crc32
         cmp     w0, w28
         b.eq    7f
         XSERR   xs_m_crc
-7:      ldr     x9, [x25, #XR_FLAG]
-        mov     w10, #1
-        stlr    w10, [x9]                       // after the rows; wakes a WFE on it
-        add     x9, x25, #XR_BUSY               // the entry may be written again
+7:      mov     w10, #1
+        stlr    w10, [x26]                      // after the rows; wakes a WFE on it
+71:     add     x9, x25, #XR_BUSY               // the entry may be written again
         stlr    wzr, [x9]
         add     x9, x20, #XD_BYTES
         ldadd   x27, x10, [x9]
@@ -740,7 +755,7 @@ xs_unpin:
 2:      ret
 
 // int xs_load(uint32 key w0) -> x0 = 0, or -1 when no slot can be had: the
-// expert gets one, pinned, and its two reads go to its disk's threads
+// expert gets one, pinned, and its reads go to its disk's threads
 xs_load:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -771,8 +786,8 @@ xs_load:
         mov     w0, w20
         bl      xs_pin
         ldr     x9, [x19, #XS_FLAGS]
-        add     x22, x9, x21, lsl #3
-        str     xzr, [x22]                      // (before the request is seen)
+        add     x22, x9, x21, lsl #XF_SHIFT
+        stp     xzr, xzr, [x22]                 // (before the request is seen)
         ldp     x12, x17, [x19, #XS_EB]         // bytes of an expert, of its gate/up
         ldr     x10, [x19, #XS_ARENA]
         madd    x23, x21, x12, x10              // the slot's rows
@@ -801,29 +816,35 @@ xs_load:
 6:      ldr     x14, [x24, #XD_HEAD]
         ldr     w18, [x9, #XE_CGU]
         ldr     w9, [x9, #XE_CDN]
-        mov     x10, #2                         // gate/up, then down
-7:      ldr     x16, [x24, #XD_RINGP]
-        and     x15, x14, #(XS_RING - 1)
-        add     x15, x16, x15, lsl #XR_SHIFT
-        add     x16, x15, #XR_BUSY
-71:     ldar    w0, [x16]                       // the ring is full: until this one's
-        cbz     w0, 8f                          // request of a round ago is finished
+        mov     x10, #0                         // gate/up, then down: x17 bytes at
+7:      mov     x16, x23                        // x23, x11 in the file, CRC-32 w18
+        lsr     x0, x17, #1                     // a half
+71:     ldr     x15, [x24, #XD_RINGP]
+        and     x1, x14, #(XS_RING - 1)
+        add     x15, x15, x1, lsl #XR_SHIFT
+        add     x1, x15, #XR_BUSY
+72:     ldar    w2, [x1]                        // the ring is full: until this one's
+        cbz     w2, 8f                          // request of a round ago is finished
         yield
-        b       71b
+        b       72b
 8:      stp     x23, x11, [x15, #XR_DST]
         str     x22, [x15, #XR_FLAG]
-        stp     w17, w18, [x15, #XR_LEN]
-        mov     w0, #1
-        stp     w13, w0, [x15, #XR_CHK]
+        mov     w1, #1
+        stp     w0, w1, [x15, #XR_LEN]
+        str     x16, [x15, #XR_PART]
+        stp     w17, w18, [x15, #XR_PLEN]
+        str     w13, [x15, #XR_CHK]
         add     x14, x14, #1
         stlr    x14, [x24]                      // XD_HEAD: after the request
-        add     x23, x23, x17
-        add     x11, x11, x17
+        add     x23, x23, x0
+        add     x11, x11, x0
+        add     x10, x10, #1
+        tbnz    x10, #0, 71b                    // its other half
         add     x22, x22, #4
         sub     x17, x12, x17
         mov     w18, w9
-        subs    x10, x10, #1
-        b.ne    7b
+        cmp     x10, #(2 * XS_HALVES)
+        b.lo    7b
         add     x9, x24, #XD_KICK
         mov     w10, #1
         ldaddal w10, w11, [x9]
@@ -1048,7 +1069,7 @@ xs_need:
 7:      ldr     w9, [x21, x10, lsl #2]
         ldr     w23, [x13, x9, lsl #2]
         sub     w23, w23, #1
-        add     x23, x14, x23, lsl #3
+        add     x23, x14, x23, lsl #XF_SHIFT
         ldar    x23, [x23]
         cmp     x23, x15
         b.ne    8f
@@ -1146,7 +1167,7 @@ xs_dn:
         ldr     w9, [x18, x9, lsl #2]
         sub     w9, w9, #1                      // its slot
         ldr     x18, [x11, #XS_FLAGS]
-        add     x18, x18, x9, lsl #3
+        add     x18, x18, x9, lsl #XF_SHIFT
         add     x18, x18, x12
         ldr     x12, [x11, #XS_EB]
         madd    x13, x9, x12, x13

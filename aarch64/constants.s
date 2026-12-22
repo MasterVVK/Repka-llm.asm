@@ -433,7 +433,7 @@
 // --- xstore.s: xs_st, the experts on disk ---
         .equ XS_ACT,    0               // 1: the current layer's experts are in a store
         .equ XS_ROW,    8               // its row of XS_WHERE
-        .equ XS_FLAGS,  16              // u32 [slots][2]: the gate/up, the down rows are read
+        .equ XS_FLAGS,  16              // [slots] of 16 bytes: which rows are read (XF_*)
         .equ XS_ARENA,  24              // the slots
         .equ XS_EB,     32              // bytes of an expert (a slot), then of its gate/up
         .equ XS_GUB,    40
