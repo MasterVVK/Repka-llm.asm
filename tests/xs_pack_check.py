@@ -7,12 +7,14 @@ aarch64/xspack.s (the files), against docs/DESIGN.ru.md.
   AS=.. LD=.. sh aarch64/build_xspack.sh
   QEMU=qemu-aarch64-static python3 tests/xs_pack_check.py [--work DIR]
       a small model made here (random weights, all three types of experts), in
-      a few seconds: the files, an overlay, the rules of a placement, and what
-      must be refused: a stream with a wrong byte, one that ends early or late,
-      one of another recipe, damaged files
+      a minute or more by the disk: the files, an overlay, the rules of a
+      placement, and what must be refused: a stream with a wrong byte, one that
+      ends early or late, one of another recipe, damaged files
   ... --model FILE.asmbin [--overlay FILE.ovl] [--keep PREFIX]
-      the same way with a real file; --keep leaves PREFIX.dense.asmbin, .xs0
-      and .xs1
+      the same way with a real file, which needs room for it once more; --keep
+      leaves PREFIX.dense.asmbin, .xs0 and .xs1
+  ... --model FILE.asmbin --compare PREFIX
+      files that are there already
   ... --model FILE.asmbin --sample
       one expert of every layer only: the types and rows of a file that is too
       large to read whole
@@ -33,6 +35,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
@@ -232,8 +235,7 @@ def check_dense(model, overlay, dense):
             m = min(1 << 25, n - i)
             ok(src.read(o + i, m) == dst.read(p + i, m), f"{name}: other bytes")
     ok(total == dst.size - min(at2.values()) and min(at2.values()) == min(at.values()), "the whole file")
-    ok([k for k, _ in sorted(at.items(), key=lambda x: x[1])] == [k for k, _ in sorted(at2.items(), key=lambda x: x[1])],
-       "the order of the tensors")
+    ok(sorted(at, key=at.get) == sorted(at2, key=at2.get), "the order of the tensors")
     print(f"  dense: {dst.size:,d} bytes, {len(at)} tensors as in the model")
 
 
@@ -250,7 +252,8 @@ def check_stores(model, stores, all_there=True):
         s = File(path)
         magic, ver, num, layers, experts, size, gu_size, at, first, count, total, model_no = struct.unpack(
             "<8s6I5Q", s.read(0, 72))
-        gu_all, dn_all = ({2 * edim * dim * row[t[2]] // 16 for t in table}, {dim * edim * row[t[3]] // 16 for t in table})
+        gu_all = {2 * edim * dim * row[t[2]] // 16 for t in table}
+        dn_all = {dim * edim * row[t[3]] // 16 for t in table}
         ok((magic, ver, num, layers, experts) == (b"ASMXST1\0", 1, f, L, E), f"{path}: header")
         ok(gu_all == {gu_size} and dn_all == {size - gu_size}, f"{path}: bytes of an expert")
         ok(at == PAGE and first % 65536 == 0 and first >= at + 16 * L * E, f"{path}: offsets")
@@ -423,6 +426,17 @@ def small(work):
     plan(model, p("b.xsr"), "--budget", "60")
     ok(open(p("b.xsr"), "rb").read() == open(recipe, "rb").read(), "the same recipe from the CRCs of several runs")
     ok(all(stream(recipe, model, "--io", x) == whole for x in ("drop", "cached")), "the same stream however it is read")
+    for only in ("xs0", "xs1", "dense"):
+        s = subprocess.run([*SEND, recipe, model, "--only", only, "--rate", "0"], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE)
+        n = int(s.stderr.decode().split("; ")[-1].split()[0].replace(",", ""))
+        t = np.frombuffer(open(recipe, "rb").read(), xs_plan.PIECE, u32(open(recipe, "rb").read(68), 64), 256)
+        t = t[t["to"] >> xs_plan.FILES.index(only) & 1 == 1]
+        gaps = 1 + int((t["at"][1:] != t["at"][:-1] + t["bytes"][:-1]).sum())
+        ok(len(s.stdout) - 32 == t["bytes"].sum() and n <= len(s.stdout) + 2 * PAGE * gaps, f"{only}: {n} bytes read")
+    t0 = time.time()
+    s = subprocess.run([*SEND, recipe, model, "--rate", "5"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ok(s.stdout == whole and time.time() - t0 > (len(whole) - (1 << 20)) / 5e6, "the limit on the speed")
 
     # one file after the other
     for f in ("xs0", "xs1", "dense"):
@@ -430,6 +444,17 @@ def small(work):
     ok(all(open(p("o" + f), "rb").read() == want[f] for f in want), "files written one by one")
     pack(recipe, files(p("o"), ["xs1"]), whole)
     ok(open(p("o.xs1"), "rb").read() == want[".xs1"], "one file from the stream of all")
+
+    # a file system without O_DIRECT (tmpfs before Linux 6.6)
+    if os.path.isdir("/dev/shm"):
+        shm = tempfile.mkdtemp(dir="/dev/shm")
+        try:
+            pack(recipe, files(os.path.join(shm, "s")), whole)
+            ok(all(open(os.path.join(shm, "s" + f), "rb").read() == want[f] for f in want), "the files on a tmpfs")
+            text = run([*XSPACK, "--verify", "--recipe", recipe, *files(os.path.join(shm, "s"))])
+            print(f"  tmpfs: {'no O_DIRECT, ' if 'no O_DIRECT' in text else ''}the same files")
+        finally:
+            shutil.rmtree(shm)
 
     # reading back
     run([*XSPACK, "--verify", "--recipe", recipe, *files(p("s"))], says="model")
@@ -610,9 +635,14 @@ def real(model, overlay, work, keep, budget):
     ok(status == 0, f"packed: status {status}")
     print(f"  pack: {time.time() - t0:.0f} s", flush=True)
     real_check(model, prefix)
+    head = open(prefix + ".dense.asmbin", "rb").read(512)
+    if not keep:                        # room for the next ones
+        for name in files(prefix)[1::2]:
+            os.remove(name)
     # a wrong byte and an early end, near the front to be quick about it
     size = u64(open(recipe, "rb").read(104), 96)
-    for kw, says in (({"flip": 32 + 30000001}, "damaged on the way"), ({"cut": 32 + 30000001}, "ends after 30000001 of")):
+    for kw, says in (({"flip": 32 + 30000001}, "damaged on the way"),
+                     ({"cut": 32 + 30000001}, "ends after 30000001 of")):
         status, text = piped(recipe, model, files(p("bad"), ["dense"]), only="dense", **kw)
         ok(status == 1 and says in text and os.path.getsize(p("bad.dense.asmbin")) == size, f"{kw}: {text}")
         ok(not any(open(p("bad.dense.asmbin"), "rb").read(512)), "no header")
@@ -624,8 +654,8 @@ def real(model, overlay, work, keep, budget):
         print(last_lines(text), end="")
         ok(status == 0, f"packed with the overlay: status {status}")
         check_dense(model, overlay, p("ov.dense.asmbin"))
-        a, b = (open(x, "rb").read(512) for x in (prefix + ".dense.asmbin", p("ov.dense.asmbin")))
-        ok(u64(a, 504) == u64(b, 504), "the overlay leaves the model's number")
+        other = open(p("ov.dense.asmbin"), "rb").read(512)
+        ok(u64(head, 504) == u64(other, 504), "the overlay leaves the model's number")
         run([*XSPACK, "--verify", "--recipe", p("ov.xsr"), *files(p("ov"), ["dense"])])
         os.remove(p("ov.dense.asmbin"))
 

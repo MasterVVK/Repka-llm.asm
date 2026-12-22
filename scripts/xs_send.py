@@ -58,8 +58,9 @@ class Recipe:
 
 
 class Source:
-    """A file read front to back in whole pages; .take(at, n) gives the bytes
-    as views of a buffer that the next call writes over."""
+    """A file read front to back in whole pages; .take(at, n, end) gives n
+    bytes as views of a buffer that the next call writes over, reading ahead
+    as far as end."""
 
     def __init__(self, path, size, io):
         if os.path.getsize(path) != size:
@@ -79,30 +80,35 @@ class Source:
                 print(f"{path}: no O_DIRECT here, its pages are dropped after they are read", file=sys.stderr)
         if self.fd < 0:
             self.fd = os.open(path, os.O_RDONLY)
+            if self.io == "drop":               # (no more pages than are asked for)
+                os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
         self.buf = mmap.mmap(-1, CHUNK)         # (page aligned, as O_DIRECT needs it)
         self.view = memoryview(self.buf)
         self.at = self.end = 0                  # what of the file the buffer holds
+        self.done = 0                           # bytes read
 
-    def take(self, at, n):
+    def take(self, at, n, end):
         while n:
             if not self.at <= at < self.end:
-                self.fill(at // PAGE * PAGE)
+                self.fill(at // PAGE * PAGE, end)
             k = min(n, self.end - at)
             yield self.view[at - self.at:at - self.at + k]
             at += k
             n -= k
 
-    def fill(self, at):
+    def fill(self, at, end):
         got = 0
-        want = min(CHUNK, self.size - at)
+        room = min(CHUNK, -(-end // PAGE) * PAGE - at)
+        want = min(room, self.size - at)
         while got < want:                       # (a short read of O_DIRECT ends on a page or at the end)
-            k = os.preadv(self.fd, [self.view[got:]], at + got)
+            k = os.preadv(self.fd, [self.view[got:room]], at + got)
             if k <= 0 or (k % PAGE and got + k < want):
                 raise SystemExit(f"{self.path}: ends at {at + got + max(k, 0):,d}")
             got += k
         if self.io == "drop":
-            os.posix_fadvise(self.fd, at, CHUNK, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(self.fd, at, room, os.POSIX_FADV_DONTNEED)
         self.at, self.end = at, at + got
+        self.done += got
 
 
 def model_number(path):
@@ -118,6 +124,17 @@ def model_number(path):
             f.seek(struct.unpack_from("<Q", h, at)[0])
             sha.update(f.read(n * layers))
     return struct.unpack("<Q", sha.digest()[:8])[0]
+
+
+def run_ends(pieces):
+    """for each piece the end of the run of bytes that is needed from it on: the
+    pieces that follow it in the same file without a gap"""
+    ends, nearest = [], {}
+    for at, n, overlay, _, _ in reversed(pieces):
+        start, end = nearest.get(overlay, (None, None))
+        nearest[overlay] = at, end if start == at + n else at + n
+        ends.append(nearest[overlay][1])
+    return ends[::-1]
 
 
 def write_all(fd, view):
@@ -158,9 +175,9 @@ def main():
     write_all(1, struct.pack("<8sIIQQ", b"ASMXSS1\0", r.crc, mask, total, 0))
     start = due = said = time.monotonic()
     sent = 0
-    for at, n, overlay, _, crc in pieces:
+    for (at, n, overlay, _, crc), end in zip(pieces, run_ends(pieces)):
         c = 0
-        for view in sources[overlay].take(at, n):
+        for view in sources[overlay].take(at, n, end):
             now = time.monotonic()
             if due > now:
                 time.sleep(due - now)
@@ -176,8 +193,8 @@ def main():
             print(f"sent {sent / 1e9:.2f} of {total / 1e9:.2f} GB, {sent / 1e6 / (now - start):.1f} MB/s",
                   file=sys.stderr, flush=True)
     now = time.monotonic()
-    print(f"sent {sent:,d} bytes in {now - start:.1f} s, {sent / 1e6 / max(now - start, 1e-9):.1f} MB/s",
-          file=sys.stderr)
+    print(f"sent {sent:,d} bytes in {now - start:.1f} s, {sent / 1e6 / max(now - start, 1e-9):.1f} MB/s; "
+          f"{sum(s.done for s in sources if s):,d} read", file=sys.stderr)
 
 
 if __name__ == "__main__":
