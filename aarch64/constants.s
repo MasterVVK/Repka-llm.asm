@@ -465,6 +465,7 @@
         .equ XS_PKEY,   240
         .equ XS_CNT,    248             // u64 [2]: experts named, read, in generation
         .equ XS_CNTP,   264             // the same for prompts
+        .equ XS_TOLD,   280             // u64 bytes read that a report has counted
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
         .equ XS_STSZ,   384
 

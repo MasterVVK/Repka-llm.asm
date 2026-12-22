@@ -1860,6 +1860,7 @@ _start:
         mov     x1, x9
         mov     x2, #40
         bl      sys_write_all
+        bl      xs_report               // the experts read from disk
         b       .Lsrv_loop
 .Lsrv_exit:
         ldr     x0, [x24, #O_GPU]

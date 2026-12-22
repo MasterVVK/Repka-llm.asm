@@ -920,6 +920,11 @@ xs_fill:
         b.lo    7b
         bl      xs_drain
         bl      xs_unpin
+        ADR_L   x9, xs_dev                      // (xs_report: from here on)
+        ldr     x10, [x9, #XD_BYTES]
+        ldr     x11, [x9, #(XD_SZ + XD_BYTES)]
+        add     x10, x10, x11
+        str     x10, [x19, #XS_TOLD]
         fmov    s0, #1.0
         .ifdef  XS_TEST_NOW                     // tests: so many tokens later
         ldr     w9, =XS_TEST_NOW
@@ -1368,7 +1373,8 @@ xs_run:
         ldp     x29, x30, [sp], #64
         ret
 
-// void xs_report(void): a line of statistics, after the answer's
+// void xs_report(void): a line of statistics about the prompt and its answer
+// (with --serve: of each request), whose counts then start anew
 xs_report:
         ADR_L   x9, xs_st
         ldr     x10, [x9, #XS_NL]
@@ -1399,7 +1405,10 @@ xs_report:
         ADR_L   x9, xs_dev
         ldr     x1, [x9, #XD_BYTES]
         ldr     x10, [x9, #(XD_SZ + XD_BYTES)]
-        add     x1, x1, x10
+        add     x10, x1, x10
+        ldr     x1, [x19, #XS_TOLD]             // but for those told of before
+        str     x10, [x19, #XS_TOLD]
+        sub     x1, x10, x1
         lsr     x1, x1, #20
         mov     x0, #2
         bl      write_u64
@@ -1419,6 +1428,9 @@ xs_report:
         mov     x0, #2
         ADR_L   x1, xs_m_r7
         bl      write_cstr
+        stp     xzr, xzr, [x19, #XS_CNT]
+        stp     xzr, xzr, [x19, #XS_CNTP]
+        str     xzr, [x19, #XS_WAITED]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
         ret
@@ -1448,7 +1460,7 @@ xs_m_r2: .asciz " of "
 xs_m_r3: .asciz " for the prompt, "
 xs_m_r4: .asciz " of "
 xs_m_r5: .asciz " for the answer; "
-xs_m_r6: .asciz " MiB from disk in all, the threads waited "
+xs_m_r6: .asciz " MiB from disk, the threads waited "
 xs_m_r7: .asciz " ms for it\n"
 
         .bss
