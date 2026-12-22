@@ -14,9 +14,10 @@
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
 # res-DATE-TIME/. No service, frequency or setting is touched. Guards: any sensor at 85 C, MemAvailable below 1.5 GiB,
-# new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time limits.
-# Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 5 memory, 6 temperature,
-# 7 time, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time limits, and the eMMC's own: read
+# at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit into MEM and came back page by page.
+# Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
+# 5 memory, 6 temperature, 7 time, 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 cd "$HERE" || exit 2
@@ -51,6 +52,23 @@ echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 keeper & KEEPER=$!
 
+AT= WAS= FAST=0 PEAK=0
+emmc() { # with every look at the kernel's log: how fast the eMMC is read; what the run has in memory, into memory.txt
+  local r now=${EPOCHREALTIME/./} v
+  read -r r _ < <(sectors "${DISKS##* }")
+  if [ -n "$AT" ] && [ $((now - AT)) -gt 500000 ]; then
+    v=$(((r - WAS) * 512 / (now - AT)))         # bytes in a microsecond: MB/s
+    [ $v -gt $PEAK ] && PEAK=$v
+    if [ $v -gt $((LOAD_RATE * 3 / 2)) ]; then FAST=$((FAST + 1)); else FAST=0; fi
+    [ $FAST -ge 2 ] && { WHY="the eMMC is read at $v MB/s, it should be $LOAD_RATE at most"; CODE=4; FAST=0; }
+    AT=$now WAS=$r
+  fi
+  [ -n "$AT" ] || { AT=$now WAS=$r; }
+  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|workingset_refault_file)$/ { s = s " " $1 " " $2 }
+    END { print t, "emmc_mb_s", v s }' "$CG/memory.stat" >> "$OUT/memory.txt" 2>/dev/null
+}
+ALSO=emmc
+
 LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG=
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
@@ -59,6 +77,8 @@ for r in "${RUNS[@]}"; do
     python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --xs "$XS0" --xs2 "$XS1" --ple "$PLE" -t $THREADS -c $CTX \
     --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
   [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
+  say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
+  PEAK=0
 done
 say "-- what came out"
 for r in "${RUNS[@]}"; do grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done

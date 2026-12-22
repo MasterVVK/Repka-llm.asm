@@ -5,7 +5,7 @@ is not right and each way to end early.
   test_xsfwin.py WORK_DIR QEMU ENGINE PLE PREFIX REF.json [CASE...]
       PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py)
 """
-import itertools, json, os, shutil, signal, sys
+import itertools, json, os, shutil, signal, sys, time
 from fakeboard import Window, run_all
 
 WORK, QEMU, ENGINE, PLE, PREFIX, REF = (os.path.abspath(p) for p in sys.argv[1:7])
@@ -44,7 +44,7 @@ class Full(Window):
 CASES = {}
 def case(f): CASES[f.__name__] = f; return f
 @case
-def ok(c): c.start(); return c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as .*known", "one: ask: .* 2 of 2 as they", "every answer is that of", "memory.max 2097152000, memory.swap.max 0"])
+def ok(c): c.start(); return c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as .*known", "one: ask: .* 2 of 2 as they", "plain: the eMMC was read at 0 MB/s at most; anon [0-9]+ file", "every answer is that of", "memory.max 2097152000, memory.swap.max 0"])
 @case
 def other_token(c): c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["plain: ask: p6: OTHER TOKENS from number 1 of 3", "one: ask: .* 1 of 2 as they", "not as they have to be: plain one"])
 @case
@@ -55,6 +55,11 @@ def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case
 def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["STOP in plain: the kernel's log: .*CQE recovery"])
+@case
+def emmc_fast(c):                               # the dense file comes back page by page
+    def fast(n=[1000]):
+        for _ in range(16): n[0] += 1000000; c.a.put("sys/class/block/mmcblk0/stat", f"1 0 {n[0]} 0 1 0 0 0 0 0 0\n"); time.sleep(0.5)
+    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 100 at most"])
 @case
 def low_memory(c): c.during(lambda: c.a.mem(1500), 3, "plain"); return c.finish(5, ["STOP in plain: MemAvailable 1500 MiB"])
 @case
