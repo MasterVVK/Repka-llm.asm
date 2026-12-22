@@ -81,6 +81,7 @@
         .equ XH_SZ,             32
 
 // an expert store (docs/DESIGN.ru.md): header, table entry
+        .equ STORE_VERSION,     2
         .equ XS_VERSION,        8
         .equ XS_FILE,           12
         .equ XS_LAYERS,         16
@@ -89,13 +90,16 @@
         .equ XS_GU,             28
         .equ XS_TABLE,          32
         .equ XS_FIRST,          40
-        .equ XS_COUNT,          48
+        .equ XS_COUNT,          48              // parts: an expert's gate/up or down rows
         .equ XS_SIZE,           56
         .equ XS_NUMBER,         64
         .equ XS_HDR,            72
-        .equ XE_SLOT,           0
-        .equ XE_CRC_GU,         4
-        .equ XE_CRC_DN,         8
+        .equ XE_GU,             0               // u32 where they are in pages, 0: not here
+        .equ XE_DN,             4
+        .equ XE_CRC_GU,         8
+        .equ XE_CRC_DN,         12
+        .equ XE_RANK,           16              // u32 by popularity; 12 bytes of zeros
+        .equ XE_SHIFT,          5
 
         .equ PAGE,              4096
         .equ BIG,               (64 << 20)      // a recipe, a piece, an expert: at most
@@ -466,18 +470,24 @@ load_recipe:
         b.ne    8f
         mov     x0, x22
         bl      check_recipe
-        cbnz    x0, 8f
+        cmp     x0, #1
+        b.eq    8f
+        b.hi    7f
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
+7:      mov     x1, x19
+        ADR_L   x0, m_old
+        b       die
 8:      mov     x1, x19
         ADR_L   x0, m_recipe
         b       die
 
 // int check_recipe(const void *rec x0) -> 0, or 1: the tables inside the
 // recipe, every piece within the largest and within its files, and of the
-// bytes that its rows take. Leaf but for row_bytes.
+// bytes that its rows take; 2: it makes stores of another version. Leaf but
+// for row_bytes.
 check_recipe:
         stp     x29, x30, [sp, #-16]!
         mov     x15, x0
@@ -564,10 +574,21 @@ check_recipe:
         sub     x3, x3, x1
         cmp     x2, x3
         b.hi    9f
-        add     x6, x6, #XB_SZ
+        cbz     w0, 51f                         // the dense file's
+        cbnz    x1, 51f
+        cmp     x2, #XS_HDR                     // a store's header
+        b.lo    9f
+        ldr     x3, [x6, #XB_AT]
+        add     x3, x3, x15
+        ldr     w3, [x3, #XS_VERSION]
+        cmp     w3, #STORE_VERSION
+        b.ne    8f
+51:     add     x6, x6, #XB_SZ
         sub     x5, x5, #1
         b       5b
 6:      mov     x0, #0
+        b       10f
+8:      mov     x0, #2
         b       10f
 9:      mov     x0, #1
 10:     ldp     x29, x30, [sp], #16
@@ -1260,24 +1281,25 @@ verify_dense:
 
 // uint64 verify_store(uint64 file x0, int fd x1, uint64 size x2) -> damaged
 // parts of a store: its header, its table, gate/up or down rows of an expert.
-// The experts are read by their places, front to back.
-//   x19 file, then its path  x20 fd  x21 the header (g_store)  x22 the table
-//   x23 u32 [place] entry of the table plus 1  x24 place  x25 experts here
-//   x26 damaged  x27 the entry  x28 the rows
+// The rows follow each other by popularity, an expert's down right after its
+// gate/up, so the experts are gone through by rank: once to see that the table
+// says the same, then to read the rows, front to back.
+//   x19 its path  x20 fd  x21 the header (g_store)  x22 the table
+//   x23 u32 [rank] entry of the table plus 1  x24 rank  x25 entries
+//   x26 damaged  x27 the entry  x28 where the next rows are
 verify_store:
-        stp     x29, x30, [sp, #-112]!
+        stp     x29, x30, [sp, #-128]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
-        str     x2, [sp, #96]
+        str     x2, [sp, #96]                   // (104: how many gate/up, 112: down)
         mov     x20, x1
         mov     x26, #0
         ADR_L   x9, g_path
-        ldr     x28, [x9, x0, lsl #3]
+        ldr     x19, [x9, x0, lsl #3]
         sub     w27, w0, #1                     // the number it should have
-        mov     x19, x28
         mov     x0, x20
         mov     x1, #0
         mov     x2, #XS_HDR
@@ -1294,7 +1316,7 @@ verify_store:
         cmp     x9, x10
         b.ne    .Lv_header
         ldr     w9, [x21, #XS_VERSION]
-        cmp     w9, #1
+        cmp     w9, #STORE_VERSION
         b.ne    .Lv_header
         ldr     w9, [x21, #XS_FILE]
         cmp     w9, w27
@@ -1307,7 +1329,7 @@ verify_store:
         sub     w11, w10, #1
         cmp     w11, #MOE_MAX_EXP
         b.hs    .Lv_header
-        mul     x27, x9, x10                    // entries of the table
+        mul     x25, x9, x10                    // entries of the table
         ldr     w9, [x21, #XS_EBYTES]
         ldr     w10, [x21, #XS_GU]
         cmp     w10, w9
@@ -1319,7 +1341,7 @@ verify_store:
         mov     w11, #BIG
         cmp     w9, w11
         b.hi    .Lv_header
-        ldp     x10, x11, [x21, #XS_TABLE]      // the table, the first expert
+        ldp     x10, x11, [x21, #XS_TABLE]      // the table, the first rows
         ldr     x12, [sp, #96]
         cmp     x11, x12
         b.hi    .Lv_header
@@ -1330,99 +1352,112 @@ verify_store:
         cbz     x10, .Lv_header
         cmp     x10, x11
         b.hi    .Lv_header
-        add     x13, x10, x27, lsl #4
+        add     x13, x10, x25, lsl #XE_SHIFT
         cmp     x13, x11
         b.hi    .Lv_header
-        ldp     x25, x13, [x21, #XS_COUNT]      // experts here, the file's size
-        cmp     x25, x27
-        b.hi    .Lv_header
-        madd    x14, x25, x9, x11
-        cmp     x14, x13
-        b.ne    .Lv_header
+        ldr     x13, [x21, #XS_SIZE]
         cmp     x13, x12
         b.ne    .Lv_header
-        // the table, and which entry each place belongs to
-        lsl     x0, x27, #4
+        // the table, and which entry has each rank
+        lsl     x0, x25, #XE_SHIFT
         bl      map_anon
         mov     x22, x0
         mov     x0, x20
         ldr     x1, [x21, #XS_TABLE]
-        lsl     x2, x27, #4
+        lsl     x2, x25, #XE_SHIFT
         bl      window
         mov     x9, #0
-1:      ldr     q0, [x0, x9]
-        str     q0, [x22, x9]
-        add     x9, x9, #16
-        cmp     x9, x27, lsl #4
+1:      ldp     q0, q1, [x0], #(1 << XE_SHIFT)
+        add     x10, x22, x9, lsl #XE_SHIFT
+        stp     q0, q1, [x10]
+        add     x9, x9, #1
+        cmp     x9, x25
         b.lo    1b
-        add     x0, x25, #1
-        lsl     x0, x0, #2
+        lsl     x0, x25, #2
         bl      map_anon
         mov     x23, x0
         mov     x9, #0
-        mov     x10, #0                         // places that have an owner
-2:      add     x11, x22, x9, lsl #4
+2:      add     x10, x22, x9, lsl #XE_SHIFT
         add     x9, x9, #1
-        ldr     w11, [x11, #XE_SLOT]
-        cbz     w11, 3f
+        ldp     w11, w12, [x10, #XE_RANK]
+        ldr     x13, [x10, #(XE_RANK + 8)]
+        orr     x12, x12, x13
+        cbnz    x12, .Lv_table                  // not zeros
         cmp     x11, x25
-        b.hi    .Lv_table
+        b.hs    .Lv_table
         ldr     w12, [x23, x11, lsl #2]
-        cbnz    w12, .Lv_table                  // two experts at one place
+        cbnz    w12, .Lv_table                  // two experts of one rank
         str     w9, [x23, x11, lsl #2]
-        add     x10, x10, #1
-3:      cmp     x9, x27
+        cmp     x9, x25
         b.lo    2b
-        cmp     x10, x25
+        // where the rows are, in pages: no gap from the first to the file's end
+        ldr     x28, [x21, #XS_FIRST]
+        lsr     x28, x28, #12
+        ldr     w13, [x21, #XS_GU]
+        ldr     w14, [x21, #XS_EBYTES]
+        sub     w14, w14, w13
+        lsr     w13, w13, #12
+        lsr     w14, w14, #12
+        mov     x9, #0
+        mov     x10, #0                         // gate/up here
+        mov     x11, #0                         // down here
+3:      ldr     w12, [x23, x9, lsl #2]
+        sub     x12, x12, #1
+        add     x12, x22, x12, lsl #XE_SHIFT
+        ldp     w15, w12, [x12]                 // (XE_GU, XE_DN)
+        cbz     w15, 31f
+        cmp     x15, x28
         b.ne    .Lv_table
+        add     x28, x28, x13
+        add     x10, x10, #1
+31:     cbz     w12, 32f
+        cmp     x12, x28
+        b.ne    .Lv_table
+        add     x28, x28, x14
+        add     x11, x11, #1
+32:     add     x9, x9, #1
+        cmp     x9, x25
+        b.lo    3b
+        ldr     x12, [sp, #96]
+        cmp     x12, x28, lsl #12
+        b.ne    .Lv_table
+        ldr     x12, [x21, #XS_COUNT]
+        add     x9, x10, x11
+        cmp     x9, x12
+        b.ne    .Lv_table
+        stp     x10, x11, [sp, #104]
+        // the rows
+        ldr     x28, [x21, #XS_FIRST]
         mov     x24, #0
 4:      cmp     x24, x25
         b.hs    8f
-        mov     x0, x20
-        ldr     w2, [x21, #XS_EBYTES]
-        ldr     x1, [x21, #XS_FIRST]
-        madd    x1, x24, x2, x1
-        bl      window
-        mov     x28, x0
-        add     x24, x24, #1
         ldr     w27, [x23, x24, lsl #2]
+        add     x24, x24, #1
         sub     x27, x27, #1
-        add     x27, x22, x27, lsl #4           // the entry
-        ldr     w1, [x21, #XS_GU]
-        mov     w2, #0
-        bl      crc32
-        ldr     w2, [x27, #XE_CRC_GU]
-        cmp     w0, w2
-        b.eq    5f
-        mov     w1, w0
+        add     x27, x22, x27, lsl #XE_SHIFT
+        ldr     w9, [x27, #XE_GU]
+        cbz     w9, 5f
+        ldr     w2, [x21, #XS_GU]
         ADR_L   x3, m_gu
+        ldr     w4, [x27, #XE_CRC_GU]
         bl      .Lv_rows
-5:      ldr     w1, [x21, #XS_GU]
-        add     x0, x28, x1
+5:      ldr     w9, [x27, #XE_DN]
+        cbz     w9, 4b
         ldr     w2, [x21, #XS_EBYTES]
-        sub     x1, x2, x1
-        mov     w2, #0
-        bl      crc32
-        ldr     w2, [x27, #XE_CRC_DN]
-        cmp     w0, w2
-        b.eq    6f
-        mov     w1, w0
+        ldr     w9, [x21, #XS_GU]
+        sub     w2, w2, w9
         ADR_L   x3, m_down
+        ldr     w4, [x27, #XE_CRC_DN]
         bl      .Lv_rows
-6:      ldr     w9, [x21, #XS_EBYTES]
-        ADR_L   x0, m_verified
-        mul     x1, x24, x9
-        mul     x2, x25, x9
-        bl      every10
         b       4b
 8:      cbnz    x26, 9f
-        ldr     w9, [x21, #XS_EBYTES]
-        mul     x0, x25, x9
+        ldr     x4, [x21, #XS_SIZE]
+        ldr     x0, [x21, #XS_FIRST]
+        sub     x0, x4, x0
         bl      mb_per_s
-        mov     x5, x0
-        ldr     x4, [x21, #XS_NUMBER]
-        ldr     x3, [x21, #XS_SIZE]
-        mov     x2, x25
+        mov     x6, x0
+        ldp     x4, x5, [x21, #XS_SIZE]         // its size, the model's number
+        ldp     x2, x3, [sp, #104]
         mov     x1, x19
         ADR_L   x0, m_store_ok
         bl      say
@@ -1432,7 +1467,7 @@ verify_store:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #112
+        ldp     x29, x30, [sp], #128
         ret
 .Lv_header:
         ADR_L   x0, m_header
@@ -1444,22 +1479,42 @@ verify_store:
         mov     x26, #1
         b       9b
 
-// (of verify_store) one more damaged part: its CRC-32 w1, the table's w2, its
-// name x3; x27 the entry
+// (of verify_store) the rows at x28: x2 bytes, x3 their name, w4 the CRC-32 that
+// the table has for them; x27 the entry. x28 goes on to the next ones.
 .Lv_rows:
+        stp     x29, x30, [sp, #-48]!
+        stp     x2, x3, [sp, #16]
+        str     x4, [sp, #32]
+        mov     x0, x20
+        mov     x1, x28
+        bl      window
+        ldr     x1, [sp, #16]
+        add     x28, x28, x1
+        mov     w2, #0
+        bl      crc32
+        ldr     x5, [sp, #32]
+        cmp     w0, w5
+        b.eq    1f
         add     x26, x26, #1
         cmp     x26, #SAID_MAX
         b.hi    1f
-        mov     w5, w2
-        mov     w4, w1
+        mov     w4, w0
+        ldr     x3, [sp, #24]
         sub     x9, x27, x22
-        lsr     x9, x9, #4
+        lsr     x9, x9, #XE_SHIFT
         ldr     w10, [x21, #XS_EXPERTS]
         udiv    x1, x9, x10
         msub    x2, x1, x10, x9
         ADR_L   x0, m_store_rows
-        b       say
-1:      ret
+        bl      say
+1:      ldr     x9, [x21, #XS_FIRST]
+        ldr     x2, [x21, #XS_SIZE]
+        sub     x1, x28, x9
+        sub     x2, x2, x9
+        ADR_L   x0, m_verified
+        bl      every10
+        ldp     x29, x30, [sp], #48
+        ret
 
         .ltorg
 
@@ -1484,6 +1539,7 @@ m_room: .asciz  "[xspack] error: %s: no room for %u bytes: errno %u\n"
 m_write: .asciz "[xspack] error: %s: cannot write at %u: errno %u\n"
 m_sync: .asciz  "[xspack] error: %s: the disk did not take it: errno %u\n"
 m_recipe: .asciz "[xspack] error: %s: not a recipe of scripts/xs_plan.py, or damaged\n"
+m_old:  .asciz  "[xspack] error: %s: it makes stores of another version: run scripts/xs_plan.py again\n"
 m_nofile: .asciz "[xspack] error: the recipe has no %s\n"
 m_nostream: .asciz "[xspack] error: the standard input is not a stream of scripts/xs_send.py\n"
 m_other: .asciz "[xspack] error: the stream was made by another recipe\n"
@@ -1501,10 +1557,10 @@ m_size: .asciz  "[xspack] %s: %u bytes, the recipe has %u\n"
 m_window: .asciz "[xspack] error: cannot read %u bytes at %u: errno %u (0: the file ends)\n"
 m_blob: .asciz  "[xspack] %s: the bytes at %u (%u) are not the recipe's\n"
 m_header: .asciz "[xspack] %s: not the header of this store, or not finished\n"
-m_table: .asciz "[xspack] %s: its table is damaged\n"
+m_table: .asciz "[xspack] %s: its table is damaged, or not of these rows\n"
 m_bad:  .asciz  "[xspack] %s: DAMAGED, %u parts\n"
 m_dense_ok: .asciz "[xspack] %s: %u bytes, every CRC-32 right, %u MB/s\n"
-m_store_ok: .asciz "[xspack] %s: %u experts, %u bytes, model %X, every CRC-32 right, %u MB/s\n"
+m_store_ok: .asciz "[xspack] %s: %u gate/up, %u down, %u bytes, model %X, every CRC-32 right, %u MB/s\n"
 n_dense: .asciz "dense file"
 n_xs0:  .asciz  "xs0"
 n_xs1:  .asciz  "xs1"

@@ -16,8 +16,8 @@ code: a pack that ends without an error says that two implementations agree
 on every expert.
 
   python3 scripts/xs_plan.py MODEL.asmbin OUT.xsr [--overlay FILE.ovl]
-      [--place PLACE.json] [--xs0 N] [--xs1 rest|all|none]
-      [--crcs FILE] [--budget SECONDS] [--jobs N]
+      [--place PLACE.json] [--split experts|parts] [--xs0 N]
+      [--xs1 rest|all|none] [--crcs FILE] [--budget SECONDS] [--jobs N]
   python3 scripts/xs_plan.py MODEL.asmbin --sizes [...]
 
 --sizes reads the headers only and prints what each file takes. The CRCs need
@@ -27,20 +27,27 @@ the run ends after so many seconds with status 3, and the same command goes
 on from there. --overlay (scripts/make_overlay.py): the dense file is that of
 the model with the overlay's pages over it.
 
-The placement (--place), JSON:
+An expert has two parts, its gate/up rows and its down rows, and each file
+has any of either. The placement (--place), JSON:
   {"order": [...], "xs0": RULE, "xs1": RULE}
   order  all experts, the most popular first: numbers layer * experts + expert
          or pairs [layer, expert]; those left out follow in the default order,
          which is expert 0 of every layer, then expert 1 of every layer, ...
-  RULE   N                         the first N of the order
+  RULE   which experts, both parts of each:
+         N                         the first N of the order
          {"ranks": [[a, b], ...]}  places a .. b - 1 of the order
          {"ids": [...]}            these experts, written as in order
          "all", "none"
-         "rest"                    (xs1) those that are not in xs0
+         "rest"                    (xs1) the parts that are not in xs0
+         or a rule of these for each part:
+         {"gate_up": RULE, "down": RULE}
 --xs0 and --xs1 replace its rules. Without either: xs0 has the first 7545, or
-three quarters of a file with fewer experts, and xs1 the rest. An expert may
-be in both files. The places of a file follow the order too, so that reading
-it from the front gives the most popular experts first.
+three quarters of a file with fewer experts, and xs1 the rest. --split parts
+replaces them too: the gate/up of all experts in xs0, the down of all in xs1,
+two disks that read the two parts of an expert at once. A part may be in both
+files. In a file the parts follow each other in the order as well, an expert's
+down right after its gate/up, so that reading it from the front gives the most
+popular experts first.
 
 The recipe, little-endian:
   header, 256 bytes
@@ -88,7 +95,7 @@ import zlib
 import numpy as np
 
 PAGE = 4096
-FIRST_ALIGN = 65536                     # of a store's first expert
+FIRST_ALIGN = 65536                     # of a store's first part
 COPY_MAX = 4 << 20                      # bytes of a copied piece
 XS0_DEFAULT = 7545                      # experts on the Optane (14.34 GB)
 DENSE, XS0, XS1 = 0, 1, 2               # the files; bit f of a piece's mask
@@ -113,8 +120,10 @@ PIECE = np.dtype([("src", "<u8"), ("at", "<u8"), ("bytes", "<u4"), ("kind", "u1"
                   ("part", "u1"), ("rows", "<u2"), ("K", "<u2"), ("layer", "<u2"), ("expert", "<u2"),
                   ("crc_in", "<u4"), ("crc_out", "<u4"), ("dst", "<u8", 3)])
 BLOB = np.dtype([("file", "<u4"), ("crc", "<u4"), ("off", "<u8"), ("bytes", "<u8"), ("at", "<u8")])
-ENTRY = np.dtype([("slot", "<u4"), ("crc_gu", "<u4"), ("crc_dn", "<u4"), ("rank", "<u4")])
-assert PIECE.itemsize == 64 and BLOB.itemsize == 32 and ENTRY.itemsize == 16
+ENTRY = np.dtype([("at_gu", "<u4"), ("at_dn", "<u4"), ("crc_gu", "<u4"), ("crc_dn", "<u4"), ("rank", "<u4"),
+                  ("zero", "<u4", 3)])  # of a store's table
+STORE_VERSION = 2
+assert PIECE.itemsize == 64 and BLOB.itemsize == 32 and ENTRY.itemsize == 32
 
 
 def up(n, to):
@@ -406,10 +415,12 @@ class Model:
 # ---------------------------------------------------------------------------
 
 class Placement:
-    """.order: experts (layer * E + expert) by popularity, .files: the experts of
-    xs0 and xs1, by their places"""
+    """.order: experts (layer * E + expert) by popularity, .rank: the place of
+    each in it, .has: bool [xs0, xs1][gate/up, down][expert]"""
 
-    def __init__(self, m, path=None, xs0=None, xs1=None):
+    PARTS = {"gate_up": "all", "down": "none"}, {"gate_up": "none", "down": "all"}      # --split parts
+
+    def __init__(self, m, path=None, xs0=None, xs1=None, split="experts"):
         total, E = m.layers * m.experts, m.experts
         spec = json.load(open(path, encoding="utf-8")) if path else {}
         if set(spec) - {"order", "xs0", "xs1", "comment"}:
@@ -429,24 +440,39 @@ class Placement:
         self.rank = np.empty(total, np.int64)
         self.rank[self.order] = np.arange(total)
 
-        def pick(rule, xs0=None):
+        def pick(rule, xs0):            # -> bool [expert]; xs0: which are there, for the rest
             if rule == "rest" and xs0 is not None:
-                rule = {"ids": [int(x) for x in np.setdiff1d(self.order, xs0)]}
+                return ~xs0
             if rule in ("all", "none"):
                 rule = total if rule == "all" else 0
-            if isinstance(rule, int) and 0 <= rule <= total:
-                return self.order[:rule]
-            if isinstance(rule, dict) and list(rule) == ["ranks"]:
+            if type(rule) is int and 0 <= rule <= total:
+                some = self.order[:rule]
+            elif isinstance(rule, dict) and list(rule) == ["ranks"]:
                 where = np.concatenate([np.arange(total)[a:b] for a, b in rule["ranks"]] or [np.arange(0)])
                 if len(np.unique(where)) != len(where):
                     raise SystemExit("ranks named twice")
-                return self.order[np.sort(where)]
-            if isinstance(rule, dict) and list(rule) == ["ids"]:
-                return self.order[np.sort(self.rank[ids(rule["ids"])])]
-            raise SystemExit(f"a rule that is none: {rule}")
+                some = self.order[where]
+            elif isinstance(rule, dict) and list(rule) == ["ids"]:
+                some = ids(rule["ids"])
+            else:
+                raise SystemExit(f"a rule that is none: {rule}")
+            return np.isin(np.arange(total), some)
 
-        first = pick(spec.get("xs0", min(XS0_DEFAULT, total * 3 // 4)) if xs0 is None else xs0)
-        self.files = [first, pick(spec.get("xs1", "rest") if xs1 is None else xs1, first)]
+        def parts(rule, xs0=(None, None)):
+            if not (isinstance(rule, dict) and set(rule) == {"gate_up", "down"}):
+                rule = {"gate_up": rule, "down": rule}
+            return [pick(rule["gate_up"], xs0[0]), pick(rule["down"], xs0[1])]
+
+        if split == "parts":
+            xs0, xs1 = self.PARTS
+        first = parts(spec.get("xs0", min(XS0_DEFAULT, total * 3 // 4)) if xs0 is None else xs0)
+        self.has = np.array([first, parts(spec.get("xs1", "rest") if xs1 is None else xs1, first)])
+
+    @staticmethod
+    def say(has):
+        """bool [gate/up, down][expert] -> how many, in words"""
+        gu, dn = (int(x) for x in has.sum(1))
+        return f"{gu} experts" if (has[0] == has[1]).all() else f"{gu} gate/up, {dn} down"
 
 
 class Plan:
@@ -456,9 +482,15 @@ class Plan:
     def __init__(self, m, place, dense=True):
         self.m, self.place = m, place
         L, E = m.layers, m.experts
-        self.first = up(PAGE + 16 * L * E, FIRST_ALIGN)
+        self.first = up(PAGE + ENTRY.itemsize * L * E, FIRST_ALIGN)
         self.sizes = [m.dense_bytes if dense else 0]
-        self.sizes += [self.first + len(x) * m.expert_bytes if len(x) else 0 for x in place.files]
+        # where a store has each part, 0: it has not
+        self.at = np.zeros((2, 2, L * E), np.int64)             # [xs0, xs1][gate/up, down][expert]
+        for f in range(2):
+            n = place.has[f][:, place.order].T * [m.gu_bytes, m.dn_bytes]       # bytes [rank][part]
+            end = self.first + np.cumsum(n).reshape(-1, 2)
+            self.at[f][:, place.order] = np.where(n, end - n, 0).T
+            self.sizes.append(int(end[-1, 1]) if n.any() else 0)
         pieces = []
         # the dense file: all that is kept, but for the parts with offsets in them
         fixed = sorted([(0, HEADER), (m.u64(80), 128 * L), (m.u64(240), 128 * L), (m.u64(144), 32 * L)])
@@ -472,18 +504,16 @@ class Plan:
                                        (m.moved(off + i), 0, 0)))
                 a = s + n
         # the experts
-        self.slot = np.zeros((2, L * E), np.int64)              # place in xs0, xs1, plus 1
-        for f, x in enumerate(place.files):
-            self.slot[f, x] = 1 + np.arange(len(x))
-        for i in np.flatnonzero(self.slot.any(0)):
+        for i in np.flatnonzero(place.has.any((0, 1))):
             l, e = divmod(int(i), E)
             gu, dn, tg, td = m.rows[l]
-            to = sum(1 << (f + 1) for f in range(2) if self.slot[f, i])
-            dst = [self.first + (int(s) - 1) * m.expert_bytes if s else 0 for s in self.slot[:, i]]
-            pieces.append((gu + e * m.gu_bytes, gu + e * m.gu_bytes, m.gu_bytes, tg, MODEL, to, 1, 2 * m.edim, m.dim,
-                           l, e, 0, 0, (0, *dst)))
-            pieces.append((dn + e * m.dn_bytes, dn + e * m.dn_bytes, m.dn_bytes, td, MODEL, to, 2, m.dim, m.edim,
-                           l, e, 0, 0, (0, *(d + m.gu_bytes if d else 0 for d in dst))))
+            for part, src, n, kind, rows, K in ((0, gu, m.gu_bytes, tg, 2 * m.edim, m.dim),
+                                                (1, dn, m.dn_bytes, td, m.dim, m.edim)):
+                dst = [int(x) for x in self.at[:, part, i]]
+                to = sum(1 << (1 + f) for f in range(2) if dst[f])
+                if to:
+                    pieces.append((src + e * n, src + e * n, n, kind, MODEL, to, 1 + part, rows, K, l, e, 0, 0,
+                                   (0, *dst)))
         self.pieces = np.array(pieces, PIECE)
         self.pieces = self.pieces[np.argsort(self.pieces["src"], kind="stable")]
         p = self.pieces
@@ -516,12 +546,12 @@ class Plan:
     def store_header(self, f):
         """the first page of store f (0 or 1), then its table"""
         m, L, E = self.m, self.m.layers, self.m.experts
-        n = len(self.place.files[f])
-        head = struct.pack("<8s6IQQQQQ", STORE_MAGIC, 1, f, L, E, m.expert_bytes, m.gu_bytes, PAGE, self.first, n,
-                           self.sizes[1 + f], m.number)
+        head = struct.pack("<8s6IQQQQQ", STORE_MAGIC, STORE_VERSION, f, L, E, m.expert_bytes, m.gu_bytes, PAGE,
+                           self.first, int(self.place.has[f].sum()), self.sizes[1 + f], m.number)
         t = np.zeros(L * E, ENTRY)
-        t["slot"], t["rank"] = self.slot[f], self.place.rank
-        for part, name in ((1, "crc_gu"), (2, "crc_dn")):       # also of experts that are in the other file
+        t["at_gu"], t["at_dn"] = self.at[f] // PAGE
+        t["rank"] = self.place.rank
+        for part, name in ((1, "crc_gu"), (2, "crc_dn")):       # also of parts that are in the other file only
             p = self.pieces[self.pieces["part"] == part]
             t[name][p["layer"].astype(np.int64) * E + p["expert"]] = p["crc_out"]
         return [(0, head.ljust(PAGE, b"\0")), (PAGE, t.tobytes().ljust(self.first - PAGE, b"\0"))]
@@ -580,11 +610,11 @@ class Plan:
             print(f"  of no tensor   {gb(n)}  at {a}: left out", file=out)
         for f, name in enumerate(FILES):
             if self.sizes[f]:
-                n = f"  {len(self.place.files[f - 1])} experts" if f else ""
+                n = f"  {self.place.say(self.place.has[f - 1])}" if f else ""
                 print(f"  {name:5s}          {gb(self.sizes[f])}{n}", file=out)
-        nowhere = int((~self.slot.any(0)).sum())
-        if nowhere:
-            print(f"  NOTE: {nowhere} experts are in no file", file=out)
+        nowhere = ~self.place.has.any(0)
+        if nowhere.any():
+            print(f"  NOTE: {self.place.say(nowhere)} are in no file", file=out)
         if self.place.unnamed:
             print(f"  NOTE: the order leaves out {self.place.unnamed} experts: put after the others", file=out)
         p = self.pieces
@@ -728,6 +758,8 @@ def main():
     ap.add_argument("out", nargs="?", help="the recipe, *.xsr")
     ap.add_argument("--overlay", help="pages over the model's (scripts/make_overlay.py)")
     ap.add_argument("--place", help="the experts' order and which file has which (JSON)")
+    ap.add_argument("--split", choices=["experts", "parts"], default="experts",
+                    help="parts: all gate/up rows in xs0, all down rows in xs1; experts (default): by the rules")
     ap.add_argument("--xs0", type=int, help="experts in xs0: the first N of the order")
     ap.add_argument("--xs1", choices=["rest", "all", "none"], help="experts in xs1")
     ap.add_argument("--sizes", action="store_true", help="read the headers only and print the sizes")
@@ -738,8 +770,10 @@ def main():
     a = ap.parse_args()
     if not a.out and not a.sizes:
         ap.error("the recipe's name, or --sizes")
+    if a.split == "parts" and (a.xs0 is not None or a.xs1):
+        ap.error("--split parts says what both files have: not with --xs0 or --xs1")
     m = Model(a.model, a.overlay)
-    plan = Plan(m, Placement(m, a.place, a.xs0, a.xs1))
+    plan = Plan(m, Placement(m, a.place, a.xs0, a.xs1, a.split))
     plan.report()
     if a.sizes:
         plan.check_cover(plan.blobs())

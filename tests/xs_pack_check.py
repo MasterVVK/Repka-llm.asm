@@ -10,7 +10,7 @@ aarch64/xspack.s (the files), against docs/DESIGN.ru.md.
       a minute or more by the disk: the files, an overlay, the rules of a
       placement, and what must be refused: a stream with a wrong byte, one that
       ends early or late, one of another recipe, damaged files
-  ... --model FILE.asmbin [--overlay FILE.ovl] [--keep PREFIX]
+  ... --model FILE.asmbin [--split parts] [--overlay FILE.ovl] [--keep PREFIX]
       the same way with a real file, which needs room for it once more; --keep
       leaves PREFIX.dense.asmbin, .xs0 and .xs1
   ... --model FILE.asmbin --compare PREFIX
@@ -22,9 +22,10 @@ aarch64/xspack.s (the files), against docs/DESIGN.ru.md.
 The files are read here by the text of the design and not by xs_plan.py's
 tables: every tensor of the dense file byte for byte as in the model (its
 extent: up to whatever the descriptors name next) and at an offset with the
-same remainder by 4096; every expert at its place as the NumPy repack of the
-model's rows gives it. That repack is checked by its meaning: the weights read
-from the kernels' layout are those of the rows it came from.
+same remainder by 4096; the parts of the experts one after the other by
+popularity, each as the NumPy repack of the model's rows gives it. That repack
+is checked by its meaning: the weights read from the kernels' layout are those
+of the rows it came from.
 """
 
 import argparse
@@ -240,12 +241,13 @@ def check_dense(model, overlay, dense):
 
 
 def check_stores(model, stores, all_there=True):
-    """stores: the paths of xs0 and xs1, or None"""
+    """stores: the paths of xs0 and xs1, or None -> the experts (layer * E +
+    expert) whose [gate/up, down] rows each has, and all by popularity"""
     src = File(model)
     h, _, _, table, _ = named(src)
     L, E, dim, edim = u32(h, 16), u32(h, 128), u32(h, 8), u32(h, 136)
     row = {2: 9, 3: 9, 4: 11}           # sixteenths of a byte a value
-    entries = []
+    entries, have = [], [[set(), set()], [set(), set()]]
     for f, path in enumerate(stores):
         if path is None:
             continue
@@ -254,32 +256,41 @@ def check_stores(model, stores, all_there=True):
             "<8s6I5Q", s.read(0, 72))
         gu_all = {2 * edim * dim * row[t[2]] // 16 for t in table}
         dn_all = {dim * edim * row[t[3]] // 16 for t in table}
-        ok((magic, ver, num, layers, experts) == (b"ASMXST1\0", 1, f, L, E), f"{path}: header")
+        ok((magic, ver, num, layers, experts) == (b"ASMXST1\0", 2, f, L, E), f"{path}: header")
         ok(gu_all == {gu_size} and dn_all == {size - gu_size}, f"{path}: bytes of an expert")
-        ok(at == PAGE and first % 65536 == 0 and first >= at + 16 * L * E, f"{path}: offsets")
-        ok(total == s.size == first + count * size, f"{path}: its size")
+        ok(at == PAGE and first % 65536 == 0 and first >= at + 32 * L * E, f"{path}: offsets")
+        ok(total == s.size, f"{path}: its size")
         ok(model_no == number(model), f"{path}: the model's number")
-        ok(not any(s.read(72, at - 72)) and not any(s.read(at + 16 * L * E, first - at - 16 * L * E)),
+        ok(not any(s.read(72, at - 72)) and not any(s.read(at + 32 * L * E, first - at - 32 * L * E)),
            f"{path}: zeros between")
-        t = np.frombuffer(s.read(at, 16 * L * E), "<u4").reshape(L * E, 4)
-        ok(sorted(t[t[:, 0] > 0, 0]) == list(range(1, count + 1)), f"{path}: every place once")
-        ok(sorted(t[:, 3]) == list(range(L * E)), f"{path}: the order of popularity")
-        ok((np.argsort(t[t[:, 0] > 0, 0]) == np.argsort(t[t[:, 0] > 0, 3])).all(), f"{path}: places by popularity")
-        for i in np.flatnonzero(t[:, 0]):
+        t = np.frombuffer(s.read(at, 32 * L * E), "<u4").reshape(L * E, 8)
+        ok(not t[:, 5:].any(), f"{path}: zeros in the table")
+        ok(sorted(t[:, 4]) == list(range(L * E)), f"{path}: the order of popularity")
+        # the parts by popularity, one right after the other, down after gate/up
+        end = first
+        for i in np.argsort(t[:, 4]):
             l, e = divmod(int(i), E)
             gu, dn, tg, td, _ = table[l]
-            a = src.read(gu + e * gu_size, gu_size)
-            b = src.read(dn + e * (size - gu_size), size - gu_size)
-            a = xs_plan.repack(np.frombuffer(a, np.uint8).reshape(2 * edim, -1), tg, dim).tobytes()
-            b = xs_plan.repack(np.frombuffer(b, np.uint8).reshape(dim, -1), td, edim).tobytes()
-            ok(s.read(first + (int(t[i, 0]) - 1) * size, size) == a + b, f"{path}: layer {l} expert {e}")
-            ok((zlib.crc32(a), zlib.crc32(b)) == (t[i, 1], t[i, 2]), f"{path}: layer {l} expert {e}: CRC-32")
+            for part, where, n, kind, rows in ((0, gu, gu_size, tg, 2 * edim), (1, dn, size - gu_size, td, dim)):
+                if not t[i, part]:
+                    continue
+                name = f"{path}: layer {l} expert {e} {('gate/up', 'down')[part]}"
+                ok(int(t[i, part]) * PAGE == end, f"{name}: its place")
+                b = np.frombuffer(src.read(where + e * n, n), np.uint8).reshape(rows, -1)
+                b = xs_plan.repack(b, kind, (dim, edim)[part]).tobytes()
+                ok(s.read(end, n) == b, name)
+                ok(zlib.crc32(b) == t[i, 2 + part], f"{name}: CRC-32")
+                end += n
+                have[f][part].add(int(i))
+        gus, dns = len(have[f][0]), len(have[f][1])
+        ok(end == total and gus + dns == count, f"{path}: nothing after its parts, {count} of them")
         entries.append(t)
-        print(f"  {os.path.basename(path)}: {total:,d} bytes, {count} experts as NumPy repacks them")
+        print(f"  {os.path.basename(path)}: {total:,d} bytes, {gus} gate/up and {dns} down as NumPy repacks them")
     if len(entries) == 2:
-        ok((entries[0][:, 1:] == entries[1][:, 1:]).all(), "the same CRCs and order in both tables")
+        ok((entries[0][:, 2:] == entries[1][:, 2:]).all(), "the same CRCs and order in both tables")
     if all_there:
-        ok((sum(t[:, 0] > 0 for t in entries) > 0).all(), "every expert is somewhere")
+        ok((sum(t[:, :2] > 0 for t in entries) > 0).all(), "every part is somewhere")
+    return have, [int(x) for x in np.argsort(entries[0][:, 4])]
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +436,8 @@ def small(work):
     ok(0 < known[0] < known[1] < known[2] and not os.path.exists(p("b.xsr")), "a part of the CRCs at a time")
     plan(model, p("b.xsr"), "--budget", "60")
     ok(open(p("b.xsr"), "rb").read() == open(recipe, "rb").read(), "the same recipe from the CRCs of several runs")
-    ok(all(stream(recipe, model, "--io", x) == whole for x in ("drop", "cached")), "the same stream however it is read")
+    for how in ("drop", "cached"):
+        ok(stream(recipe, model, "--io", how) == whole, "the same stream however it is read")
     for only in ("xs0", "xs1", "dense"):
         s = subprocess.run([*SEND, recipe, model, "--only", only, "--rate", "0"], stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE)
@@ -500,11 +512,24 @@ def small(work):
     data = bytearray(whole)
     data[8:12] = bad[12:16]
     refused(bytes(data), "repacked here", recipe=p("bad.xsr"))
+    # a recipe of stores in the format before this one
+    old = bytearray(r)
+    for i in range(u32(r, 72)):
+        o = u64(r, 88) + 32 * i
+        if u32(r, o) and not u64(r, o + 8):
+            a, n = u64(r, o + 24), u64(r, o + 16)
+            struct.pack_into("<I", old, a + 8, 1)
+            struct.pack_into("<I", old, o + 4, zlib.crc32(old[a:a + n]))
+    struct.pack_into("<I", old, 12, zlib.crc32(old[16:]))
+    open(p("bad.xsr"), "wb").write(old)
+    refused(whole, "stores of another version", recipe=p("bad.xsr"))
+    ok(not any(os.path.exists(p("x" + f)) for f in want), "no file is touched")
+    run([*XSPACK, "--verify", "--recipe", p("bad.xsr"), *files(p("s"))], status=1, says="stores of another version")
     for at in (0, 8, 100, 300, len(r) - 1):
         open(p("bad.xsr"), "wb").write(flipped(r, at))
         refused(whole, "not a recipe", recipe=p("bad.xsr"))
-        ok(subprocess.run([*SEND, p("bad.xsr"), model], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 1,
-           "xs_send.py: a damaged recipe")
+        s = subprocess.run([*SEND, p("bad.xsr"), model], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ok(s.returncode == 1, "xs_send.py: a damaged recipe")
 
     # the sender with a model that is not the recipe's
     m = open(model, "rb").read()
@@ -523,45 +548,108 @@ def small(work):
     pack(recipe, files(p("x"), ["xs0"]), whole, status=1, says="no room", preexec_fn=limit)
 
     # files that went bad on the disk
-    def damaged(f, at, says, how=("--recipe", recipe)):
-        open(p("d" + f), "wb").write(at(want[f]) if callable(at) else flipped(want[f], at))
+    def damaged(f, at, says, how=("--recipe", recipe), of=want):
+        """at: the byte that is wrong, or what makes the file from the right one"""
+        open(p("d" + f), "wb").write(at(of[f]) if callable(at) else flipped(of[f], at))
         run([*XSPACK, "--verify", *how, "--" + f.split(".")[1], p("d" + f)], status=1, says=says)
 
-    first = u64(want[".xs0"], 40)
-    size, gu = u32(want[".xs0"], 24), u32(want[".xs0"], 28)
     damaged(".dense.asmbin", 700, "the model's bytes at")
     damaged(".dense.asmbin", 505, "the bytes at 0 ")
     damaged(".dense.asmbin", len(want[".dense.asmbin"]) - 1, "DAMAGED, 1 parts")
     damaged(".dense.asmbin", lambda b: b[:-1], "bytes, the recipe has")
-    for how in ((), ("--recipe", recipe)):
-        damaged(".xs0", first, "gate/up: CRC-32", how)
-        damaged(".xs0", first + gu - 1, "gate/up: CRC-32", how)
-        damaged(".xs0", first + 3 * size + gu, "down: CRC-32", how)
-        damaged(".xs1", len(want[".xs1"]) - 1, "down: CRC-32", how)
-        damaged(".xs0", 4096 + 4, "gate/up: CRC-32" if not how else "the bytes at 4096", how)
-        damaged(".xs0", lambda b: b[:-4096], "not the header" if not how else "the recipe has", how)
-        damaged(".xs0", 1, "not the header" if not how else "the bytes at 0 ", how)
-    damaged(".xs0", lambda b: b[:4096] + b[4112:4116] + b[4100:], "its table is damaged", ())
+    plan(model, p("q.xsr"), "--split", "parts", "--crcs", p("s1.crcs"))
+    pack(p("q.xsr"), files(p("q")), stream(p("q.xsr"), model))
+    parts = {f: open(p("q" + f), "rb").read() for f in (".dense.asmbin", ".xs0", ".xs1")}
+    ok(parts[".dense.asmbin"] == want[".dense.asmbin"], "one dense file for every placement")
+    for of, rec in ((want, recipe), (parts, p("q.xsr"))):
+        first = u64(of[".xs0"], 40)
+        size, gu = u32(of[".xs0"], 24), u32(of[".xs0"], 28)
+        step = size if of is want else gu
+        for how in ((), ("--recipe", rec)):
+            bad = lambda f, at, says: damaged(f, at, says, how, of)
+            table = "its table is damaged" if not how else "the bytes at 4096"
+            head = "not the header" if not how else "the bytes at 0 "
+            bad(".xs0", first, "gate/up: CRC-32")
+            bad(".xs0", first + gu - 1, "gate/up: CRC-32")
+            bad(".xs0", first + 3 * step + 5, "gate/up: CRC-32")
+            if of is want:
+                bad(".xs0", first + 3 * size + gu, "down: CRC-32")
+            bad(".xs1", len(of[".xs1"]) - 1, "down: CRC-32")
+            bad(".xs0", 4096 + 8, "gate/up: CRC-32" if not how else table)
+            bad(".xs0", lambda b: b[:-4096], "not the header" if not how else "the recipe has")
+            for at in (1, 8, 12, 20, 32, 40, 56):       # (20: 16 experts become 0)
+                bad(".xs0", at, head)
+            for at in (16, 25, 29, 48):         # layers, bytes, how many parts: the table is not of these
+                if at != 25 or of is want or how:       # (gate/up alone say nothing of an expert's bytes)
+                    bad(".xs0", at, "its table is damaged" if not how else head)
+            for f, part in ((".xs0", 0), (".xs1", 1)):  # the table, u32 [64][8]
+                t = np.frombuffer(of[f][4096:6144], "<u4").reshape(64, 8)
+                i, j = (int(x) for x in np.flatnonzero(t[:, part])[:2])
+                absent = [(int(k), q) for k, q in np.argwhere(t[:, :2] == 0)][:2]
 
-    # placements
+                def other(*new):        # with these [entry, u32 of it, value]
+                    x = t.copy()
+                    for k, q, value in new:
+                        x[k, q] = value
+                    ok((x != t).any(), "another table")
+                    bad(f, lambda b: b[:4096] + x.tobytes() + b[6144:], table)
+
+                other([i, part, t[j, part]])                                    # two at one place
+                other([i, part, t[i, part] + 1])
+                other([i, part, 0])                                             # not there, but it is
+                for k, q in absent:                                             # there, but it is not
+                    other([k, q, t[i, part]])
+                    other([k, q, len(of[f]) // PAGE])
+                other([i, part, t[j, part]], [j, part, t[i, part]])             # not by popularity
+                other([i, 4, t[j, 4]], [j, 4, t[i, 4]])
+                other([i, 4, t[j, 4]])                                          # two of one rank
+                other([i, 4, 64])
+                for q in (5, 6, 7):                                             # not zeros
+                    other([63, q, 1])
+
+    # placements: whole experts, then their parts
     E, L = 16, 4
     order = [int(x) for x in np.random.default_rng(3).permutation(L * E)]
-    for place, n0, n1 in (({"order": order, "xs0": 40, "xs1": "all"}, 40, 64),
-                          ({"order": [[x // E, x % E] for x in order[:20]], "xs0": {"ranks": [[5, 30], [40, 45]]}},
-                           30, 34),
-                          ({"xs0": {"ids": [[3, 1], 7]}, "xs1": "none"}, 2, 0)):
+    by_default = [l * E + e for e in range(E) for l in range(L)]
+    some = order[:20] + [x for x in by_default if x not in order[:20]]
+    o, every, none = lambda a, b: set(order[a:b]), set(order), set()
+    for place, args, has in (
+            ({"order": order, "xs0": 40, "xs1": "all"}, (), [[o(0, 40), o(0, 40)], [every, every]]),
+            ({"order": [[x // E, x % E] for x in some[:20]], "xs0": {"ranks": [[5, 30], [40, 45]]}}, (),
+             [[set(some[5:30] + some[40:45])] * 2, [set(some[:5] + some[30:40] + some[45:])] * 2]),
+            ({"xs0": {"ids": [[3, 1], 7]}, "xs1": "none"}, (), [[{49, 7}, {49, 7}], [none, none]]),
+            ({"order": order}, ("--split", "parts"), [[every, none], [none, every]]),
+            ({"order": order, "xs0": 3, "xs1": "all"}, ("--split", "parts"), [[every, none], [none, every]]),
+            ({"order": order}, ("--split", "experts", "--xs0", "10"), [[o(0, 10)] * 2, [o(10, 64)] * 2]),
+            # a file with the gate/up of all experts and the down of some
+            ({"order": order, "xs0": {"gate_up": "all", "down": 20}}, (), [[every, o(0, 20)], [none, o(20, 64)]]),
+            ({"order": order, "xs0": {"gate_up": 40, "down": {"ranks": [[30, 50]]}},
+              "xs1": {"gate_up": "rest", "down": "all"}}, (), [[o(0, 40), o(30, 50)], [o(40, 64), every]]),
+            ({"order": order, "xs0": {"gate_up": "none", "down": {"ids": [5, 6, 7]}},
+              "xs1": {"gate_up": 10, "down": "none"}}, (), [[none, {5, 6, 7}], [o(0, 10), none]])):
         json.dump(place, open(p("place.json"), "w"))
-        text = plan(model, p("p.xsr"), "--place", p("place.json"), "--crcs", p("s1.crcs"))
-        ok(("experts are in no file" in text) == (n0 + n1 < 64), "a note on experts that are nowhere")
-        pack(p("p.xsr"), files(p("p"), ["xs0", "xs1"][:1 + (n1 > 0)]), stream(p("p.xsr"), model, "--only",
-                                                                            "xs0,xs1" if n1 else "xs0"))
-        check_stores(model, [p("p.xs0"), p("p.xs1") if n1 else None], n0 + n1 >= 64)
-        ok(u64(open(p("p.xs0"), "rb").read(72), 48) == n0, "how many are in xs0")
-        ranks = np.frombuffer(open(p("p.xs0"), "rb").read(4096 + 1024)[4096:], "<u4").reshape(-1, 4)[:, 3]
-        if "order" in place:
-            ok([int(x) for x in np.argsort(ranks)][:20] == order[:20], "the order of the placement")
-    json.dump({"order": [1, 1]}, open(p("place.json"), "w"))
-    plan(model, p("p.xsr"), "--place", p("place.json"), status=1, says="twice")
+        sizes = plan(model, "--sizes", "--place", p("place.json"), *args)
+        text = plan(model, p("p.xsr"), "--place", p("place.json"), "--crcs", p("s1.crcs"), *args)
+        ok(text.startswith(sizes), "--sizes says the same")
+        whole_model = all(has[0][i] | has[1][i] == every for i in (0, 1))
+        ok(("are in no file" in text) != whole_model, "a note on parts that are nowhere")
+        which = [f for f, x in zip(("xs0", "xs1"), has) if x[0] or x[1]]
+        pack(p("p.xsr"), files(p("p"), which), stream(p("p.xsr"), model, "--only", ",".join(which)))
+        have, ranks = check_stores(model, [p("p." + f) if f in which else None for f in ("xs0", "xs1")], whole_model)
+        ok(have == has, f"which parts are where: {place} {args}")
+        given = {0: by_default, 20: some, 64: order}[len(place.get("order", ()))]
+        ok(ranks == given, "the order of the placement")
+        for how in ((), ("--recipe", p("p.xsr"))):
+            text = run([*XSPACK, "--verify", *how, *files(p("p"), which)])
+            for f, x in zip(("xs0", "xs1"), has):
+                ok(f not in which or f"p.{f}: {len(x[0])} gate/up, {len(x[1])} down, " in text, "--verify counts them")
+    for place, says in (({"order": [1, 1]}, "twice"), ({"xs0": "rest"}, "a rule that is none"),
+                        ({"xs0": {"gate_up": 3}}, "a rule that is none"), ({"xs0": 65}, "a rule that is none"),
+                        ({"xs0": {"gate_up": {"gate_up": 1, "down": 1}, "down": 1}}, "a rule that is none"),
+                        ({"xs0": True}, "a rule that is none"), ({"xs2": 1}, "unknown keys")):
+        json.dump(place, open(p("place.json"), "w"))
+        plan(model, p("p.xsr"), "--place", p("place.json"), status=1, says=says)
+    plan(model, p("p.xsr"), "--split", "parts", "--xs0", "5", status=2, says="not with --xs0")
 
     # an overlay: other dense rows, a flag in the header; make_overlay.py makes it
     h, _, _, table, at = named(File(model))
@@ -622,12 +710,12 @@ def last_lines(text, n=4):
     return "".join(f"    {x}\n" for x in text.strip().split("\n")[-n:])
 
 
-def real(model, overlay, work, keep, budget):
+def real(model, overlay, work, keep, budget, split):
     p = lambda name: os.path.join(work, name)
     prefix = keep or p("real")
     recipe = prefix + ".xsr"
     t0 = time.time()
-    print(plan(model, recipe, "--crcs", recipe + ".crcs", "--budget", budget), end="")
+    print(plan(model, recipe, "--split", split, "--crcs", recipe + ".crcs", "--budget", budget), end="")
     print(f"  plan: {time.time() - t0:.0f} s", flush=True)
     t0 = time.time()
     status, text = piped(recipe, model, files(prefix))
@@ -649,7 +737,7 @@ def real(model, overlay, work, keep, budget):
         print(last_lines(text, 1), end="")
     os.remove(p("bad.dense.asmbin"))
     if overlay:
-        print(plan(model, p("ov.xsr"), "--overlay", overlay, "--crcs", recipe + ".crcs"), end="")
+        print(plan(model, p("ov.xsr"), "--split", split, "--overlay", overlay, "--crcs", recipe + ".crcs"), end="")
         status, text = piped(p("ov.xsr"), model, files(p("ov"), ["dense"]), ("--overlay", overlay), only="dense")
         print(last_lines(text), end="")
         ok(status == 0, f"packed with the overlay: status {status}")
@@ -670,25 +758,29 @@ def real_check(model, prefix):
     print(f"  read back: {time.time() - t0:.0f} s", flush=True)
 
 
-def sample(model, work):
+def sample(model, work, split):
     """one expert of every layer: a recipe without a dense file"""
     p = lambda name: os.path.join(work, name)
     m = xs_plan.Model(model)
-    json.dump({"xs0": {"ids": [[l, (37 * l + 5) % m.experts] for l in range(m.layers)]}, "xs1": "none"},
+    some = {"ids": [[l, (37 * l + 5) % m.experts] for l in range(m.layers)]}
+    json.dump({"xs0": some, "xs1": "none"} if split == "experts" else
+              {"xs0": {"gate_up": some, "down": "none"}, "xs1": {"gate_up": "none", "down": some}},
               open(p("place.json"), "w"))
     q = xs_plan.Plan(m, xs_plan.Placement(m, p("place.json")), dense=False)
     ok(xs_plan.Crcs(None, m).fill(q), "the CRCs")
     open(p("sample.xsr"), "wb").write(q.recipe())
     q.report()
-    pack(p("sample.xsr"), files(p("sample"), ["xs0"]), stream(p("sample.xsr"), model, "--io", "cached"))
-    check_stores(model, [p("sample.xs0"), None], all_there=False)
-    print(last_lines(run([*XSPACK, "--verify", *files(p("sample"), ["xs0"])])), end="")
+    which = ["xs0", "xs1"][:1 if split == "experts" else 2]
+    pack(p("sample.xsr"), files(p("sample"), which), stream(p("sample.xsr"), model, "--io", "cached"))
+    check_stores(model, [p("sample." + f) if f in which else None for f in ("xs0", "xs1")], all_there=False)
+    print(last_lines(run([*XSPACK, "--verify", *files(p("sample"), which)])), end="")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", default=os.path.join(ROOT, "build", "xs_pack_check"), help="for files that go again")
     ap.add_argument("--model", help="a real .asmbin v7")
+    ap.add_argument("--split", choices=["experts", "parts"], default="experts", help="with --model: as xs_plan.py's")
     ap.add_argument("--overlay", help="an overlay of it, for the dense file once more")
     ap.add_argument("--keep", metavar="PREFIX", help="leave the files of --model there")
     ap.add_argument("--compare", metavar="PREFIX", help="with --model: check files that are there already")
@@ -703,11 +795,11 @@ def main():
         if not a.model:
             small(work)
         elif a.sample:
-            sample(a.model, work)
+            sample(a.model, work, a.split)
         elif a.compare:
             real_check(a.model, a.compare)
         else:
-            real(a.model, a.overlay, work, a.keep, a.budget)
+            real(a.model, a.overlay, work, a.keep, a.budget, a.split)
     finally:
         shutil.rmtree(work)
         if made:
