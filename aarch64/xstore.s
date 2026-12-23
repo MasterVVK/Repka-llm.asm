@@ -1364,14 +1364,14 @@ xs_dn:
 
 // A prompt's pass over a layer names more experts than there may be slots:
 //
-// uint64 xs_pass_open(uint64 l x0, uint32 *ord x1, uint64 m x2, uint64 n x3,
-//                     const uint32 *start x4, const uint32 *list x5)
-// layer l runs the m experts of ord for n tokens; the pairs (token << 4 | choice)
-// of expert e are list[start[e]] .. list[start[e + 1] - 1]. -> x0 = 0 when the
-// layer's experts are not in a store; else m, and ord has those with a slot
-// first, each part in its order, and the first reads of the others are on their
-// way. Then the caller runs them in turn with xs_run, or one by one: before
-// position p xs_pass_expert(p), after it xs_pass_done(p, p + 1).
+// uint64 xs_pass_open(uint64 l x0, uint64 n x1, const uint32 *start x2,
+//                     const uint32 *list x3)
+// layer l runs its experts for n tokens; the pairs (token << 4 | choice) of
+// expert e are list[start[e]] .. list[start[e + 1] - 1]. -> x0 = 0 when the
+// layer's experts are not in a store; else those with pairs, which now have
+// their positions, the ones with a slot first, and the first reads of the
+// others are on their way. Then the caller runs them all with xs_run, or one by
+// one: before position p xs_pass_expert(p), after it xs_pass_done(p, p + 1).
 xs_pass_open:
         ADR_L   x9, xs_st
         str     xzr, [x9, #XS_ACT]
@@ -1385,11 +1385,26 @@ xs_pass_open:
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         mov     x19, x9
-        mov     x21, x1
-        mov     x22, x2
-        stp     x4, x5, [x19, #XS_PSTART]
-        str     x1, [x19, #XS_PORD]
-        str     x2, [x19, #XS_PM]
+        stp     x2, x3, [x19, #XS_PSTART]
+        str     x1, [x19, #XS_PN]
+        ADR_L   x21, xs_pord                    // the experts with pairs
+        str     x21, [x19, #XS_PORD]
+        mov     x22, #0                         // how many
+        ldr     x10, [x19, #XS_NEXP]
+        mov     x9, #0
+        ldr     w11, [x2]
+11:     add     x12, x9, #1
+        ldr     w13, [x2, x12, lsl #2]
+        cmp     w13, w11
+        b.eq    12f
+        str     w9, [x21, x22, lsl #2]
+        add     x22, x22, #1
+12:     mov     w11, w13
+        mov     x9, x12
+        cmp     x9, x10
+        b.lo    11b
+        str     x22, [x19, #XS_PM]
+        mov     x3, x1
         cbnz    x0, 2f                          // the prompt's tokens as passes of
         bl      xs_rebase                       // their own: XS_PNOW + 1 ..
         ldr     s0, [x19, #XS_NOW]
@@ -1539,10 +1554,9 @@ xs_pass_expert:
         ldp     x29, x30, [sp], #32
         ret
 
-// void xs_run(void (*fn)(uint64 i, ..) x0): fn(i) for all positions i of the
-// pass as jobs of the pool: the experts that had a slot, then the others in
-// jobs of XS_AHEAD with the reads of the next job on their way. fn adds XS_BASE
-// to its i.
+// void xs_run(void (*fn)(const uint8 *sel x0) x0): all of the pass's experts by
+// fn, which runs those whose byte of sel is 1: first the ones that had a slot,
+// then the others, XS_AHEAD at a time with the reads of the next on their way
 xs_run:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1554,10 +1568,11 @@ xs_run:
         mov     x22, #0                         // a
         ldr     x23, [x19, #XS_PR]              // b
         cbz     x23, 2f
-1:      str     x22, [x19, #XS_BASE]
-        mov     x0, x20
-        sub     x1, x23, x22
-        bl      tp_for
+1:      mov     w4, #1
+        bl      .Lxs_sel
+        blr     x20
+        mov     w4, #0
+        bl      .Lxs_sel
         mov     x0, x22
         mov     x1, x23
         bl      xs_pass_done
@@ -1574,11 +1589,20 @@ xs_run:
         cmp     x23, x22
         b.hi    1b
         XSERR   xs_m_small                      // (nothing is pinned here)
-3:      str     xzr, [x19, #XS_BASE]
-        ldp     x23, x24, [sp, #48]
+3:      ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #64
+        ret
+.Lxs_sel:                                       // sel[e] = w4 at positions a .. b - 1
+        ADR_L   x0, xs_psel
+        ldr     x1, [x19, #XS_PORD]
+        mov     x2, x22
+1:      ldr     w3, [x1, x2, lsl #2]
+        strb    w4, [x0, x3]
+        add     x2, x2, #1
+        cmp     x2, x23
+        b.lo    1b
         ret
 
 // void xs_report(void): a line of statistics about the prompt and its answer
@@ -1690,5 +1714,7 @@ xs_due: .skip 8                                 // xs_pace: ns, when the bytes r
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
 xs_late: .skip XS_NMAX * 4
+xs_pord: .skip XS_NMAX * 4                       // a prompt's pass: its experts, in turn
+xs_psel: .skip XS_NMAX                           // xs_run: 1: those that fn runs now
         .balign 64
 xs_rings: .skip XS_DEVS * (XS_RING << XR_SHIFT)
