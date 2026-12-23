@@ -476,7 +476,10 @@
         .equ XS_KEEP,   288             // the most popular experts that stay in memory
         .equ XS_LIM,    296             // a prompt: the keys up to its layer's last one, 0: no prompt
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
-        .equ XS_STSZ,   384
+        .equ XS_EL,     384             // xs_early: the layer it reads for, 0: none,
+        .equ XS_ET,     392             // the prompt's tokens whose experts it has looked
+        .equ XS_EN,     400             // at, the experts read (xs_eord)
+        .equ XS_STSZ,   448
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym

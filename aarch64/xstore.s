@@ -13,6 +13,9 @@
 //   experts of the next ones (xs_need for the tokens of a decode pass, xs_pass_*
 //   for a prompt). An expert without a slot gets one, that of the expert with
 //   the lowest score, and two read requests, gate/up first.
+// - A prompt runs a layer in passes, then the layer's experts for all of its
+//   tokens. After each pass xs_early makes the choices of its tokens and reads
+//   the experts that are missing while the passes behind it run.
 // - The I/O threads, on the CPUs the pool leaves (the A55), take the requests
 //   of their disk in turn, each a half of a part, read past the page cache
 //   straight into the slot, and the one that completes a part sets its flag. So
@@ -124,7 +127,7 @@
 
         .text
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
-        .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run
+        .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
         .global xs_parse_cpus, xs_warm, xs_gone
 
@@ -975,13 +978,13 @@ xs_small:
 // uint64 xs_victim(void) -> x0 = the expert (key) with the lowest score of
 // those that may lose their slot, the first of equal ones, or -1. A prompt has
 // all of its tokens in one pass over the layers: it takes the slots of the ones
-// behind it first, as those ahead will want theirs. Leaf, x9-x15, v0-v7,
-// v16-v20.
+// behind it first, as those ahead will want theirs (with bit 63 of XS_LIM only
+// those). Leaf, x9-x15, v0-v7, v16-v20.
 xs_victim:
         ADR_L   x9, xs_st
         ldr     x15, [x9, #XS_LIM]
-        mov     x12, x15
-        cbnz    x15, 3f
+        ands    x12, x15, #~(1 << 63)
+        b.ne    3f
 0:      ldr     x12, [x9, #XS_KEYS]
         mov     x15, #0
 3:      ldp     x10, x11, [x9, #XS_SC]          // scores, rm
@@ -1022,7 +1025,8 @@ xs_victim:
         add     x0, x0, #1
         b       2b
 8:      ret
-9:      cbnz    x15, 0b                         // none there: among all
+9:      cmp     x15, #0                         // none there: among all
+        b.gt    0b
         mov     x0, #-1
         ret
 
@@ -1532,9 +1536,10 @@ xs_dn:
 // layer l runs its experts for n tokens; the pairs (token << 4 | choice) of
 // expert e are list[start[e]] .. list[start[e + 1] - 1]. -> x0 = 0 when the
 // layer's experts are not in a store; else those with pairs, which now have
-// their positions, the ones with a slot first, and the first reads of the
-// others are on their way. Then the caller runs them all with xs_run, or one by
-// one: before position p xs_pass_expert(p), after it xs_pass_done(p, p + 1).
+// their positions, the ones in memory first, then those that xs_early has on
+// their way, and the first reads of the others are on their way too. Then the
+// caller runs them all with xs_run, or one by one: before position p
+// xs_pass_expert(p), after it xs_pass_done(p, p + 1).
 xs_pass_open:
         ADR_L   x9, xs_st
         str     xzr, [x9, #XS_ACT]
@@ -1585,42 +1590,81 @@ xs_pass_open:
         csel    x9, x9, xzr, ne
         str     x9, [x19, #XS_LIM]
         bl      xs_unpin
-        ADR_L   x24, xs_late
+        ADR_L   x13, xs_psel                    // xs_early's experts of this layer
+        mov     x17, #0                         // whose rows are still on their way:
+        ldr     x9, [x19, #XS_EL]               // to the front of xs_eord, and marked
+        str     xzr, [x19, #XS_EL]
+        cbz     x9, 3f
+        cmp     x9, x0
+        b.ne    3f
+        ldr     x9, [x19, #XS_EN]
+        ADR_L   x10, xs_eord
+        mov     x11, #1                         // both flags set
+        movk    x11, #1, lsl #32
+        ldr     x14, [x19, #XS_FLAGS]
+        ldr     x15, [x19, #XS_ROW]
+        mov     x16, #0
+21:     cmp     x16, x9
+        b.hs    3f
+        ldr     w12, [x10, x16, lsl #2]
+        add     x16, x16, #1
+        ldr     w0, [x15, x12, lsl #2]
+        sub     w0, w0, #1
+        add     x0, x14, x0, lsl #XF_SHIFT
+        ldar    x0, [x0]
+        cmp     x0, x11
+        b.eq    21b
+        str     w12, [x10, x17, lsl #2]
+        add     x17, x17, #1
+        mov     w0, #1
+        strb    w0, [x13, x12]
+        b       21b
+3:      ADR_L   x24, xs_late
         mov     x23, #0                         // position
-        mov     x9, #0
-        mov     x15, #0                         // with a slot
-        mov     x16, #0                         // without
+        mov     x15, #0                         // in memory
+        mov     x16, #0                         // without a slot
         str     xzr, [x19, #XS_PR]
         cbz     x22, 5f
-3:      ldr     w12, [x21, x23, lsl #2]
+31:     ldr     w12, [x21, x23, lsl #2]
         ldr     x10, [x19, #XS_ROW]
         ldr     w10, [x10, x12, lsl #2]
         cbz     w10, 4f
-        str     w12, [x21, x15, lsl #2]         // (never past the one just read)
-        add     x15, x15, #1
         add     w0, w20, w12
         ldr     x10, [x19, #XS_RM]              // pinned
         movz    w11, #0x7f80, lsl #16
         str     w11, [x10, x0, lsl #2]
+        ldrb    w10, [x13, x12]
+        strb    wzr, [x13, x12]
+        cbnz    w10, 41f                        // (marked: behind them)
+        str     w12, [x21, x15, lsl #2]         // (never past the one just read)
+        add     x15, x15, #1
         b       41f
 4:      str     w12, [x24, x16, lsl #2]
         add     x16, x16, #1
 41:     add     x23, x23, #1
         cmp     x23, x22
-        b.lo    3b
+        b.lo    31b
         str     x15, [x19, #XS_PR]
         ldp     x9, x10, [x19, #XS_CNTP]        // experts named, read
         add     x9, x9, x22
         add     x10, x10, x16
         stp     x9, x10, [x19, #XS_CNTP]
-        cbz     x16, 5f
         add     x11, x21, x15, lsl #2
-42:     ldr     w12, [x24], #4
+        ADR_L   x10, xs_eord
+        mov     x9, x17
+        cbz     x9, 43f
+42:     ldr     w12, [x10], #4
+        str     w12, [x11], #4
+        subs    x9, x9, #1
+        b.ne    42b
+43:     cbz     x16, 5f
+44:     ldr     w12, [x24], #4
         str     w12, [x11], #4
         subs    x16, x16, #1
-        b.ne    42b
+        b.ne    44b
 5:      ldr     x0, [x19, #XS_PR]
-        str     x0, [x19, #XS_PQ]
+        add     x9, x0, x17
+        str     x9, [x19, #XS_PQ]
         ldr     x9, [x19, #XS_AHEAD]
         add     x0, x0, x9
         bl      xs_pass_ahead
@@ -1768,6 +1812,113 @@ xs_run:
         b.lo    1b
         ret
 
+// void xs_early(uint64 start x0): q35_prefill, when a pass of a prompt has its
+// rows of buf_mbxb, the experts' input (x19 = g_ctx, x20 the prompt's end, x22
+// the model's file, x24 the layer, x25, x26 the pass's first token and how
+// many, x27 the layer's descriptor; start: the prompt's first position): the
+// experts that these tokens choose and that are not in memory are read from now
+// on, while the pass's other steps and the passes behind it run. The choices
+// are made for good, in whole groups of four tokens: mr_npu tells
+// moe_layer_batch how many tokens have them, as after a pass on the NPU. The
+// slots are taken from the layers behind this one, which the prompt needs no
+// more; when these have none left, xs_pass_open reads the others as if there
+// were no xs_early. Nothing to do on the first layer and for a few tokens.
+// Keeps x19-x29; without a store all but x9, x10.
+xs_early:
+        ADR_L   x9, xs_st
+        ldr     x10, [x9, #XS_NL]
+        cmp     x24, x10
+        ccmp    x24, #0, #4, lo
+        b.eq    1f
+        sub     x10, x20, x0                    // the prompt's tokens
+        cmp     x10, #XS_PMIN
+        b.hs    2f
+1:      ret
+2:      stp     x29, x30, [sp, #-96]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x19, x9
+        mov     x28, x0
+        ldr     x9, [x19, #XS_EL]
+        cmp     x9, x24
+        b.eq    3f                              // the layer's first pass
+        str     x24, [x19, #XS_EL]
+        stp     xzr, xzr, [x19, #XS_ET]
+3:      add     x21, x25, x26
+        cmp     x21, x20
+        sub     x21, x21, x28                   // the tokens that have their rows
+        and     x9, x21, #~3
+        csel    x21, x21, x9, hs                // (the prompt's last group may be
+        ADR_L   x23, mr_npu                     // a short one)
+        ldr     x9, [x23]
+        cmp     x9, x21
+        b.hs    4f
+        lsr     x9, x9, #2                      // the groups that are new
+        str     x9, [x23, #8]
+        ldr     x9, [x27, #D_ROUTER]
+        add     x9, x9, x22
+        ADR_L   x11, mr_router
+        stp     x9, x10, [x11]
+        R16     x9, x24, R16_ROUTER, x12
+        str     x9, [x11, #16]
+        mov     x0, x28                         // (buf_mbxb, buf_msel from start's
+        bl      q35_shift                       // rows on)
+        ldr     x9, [x23, #8]
+        add     x1, x21, #3
+        lsr     x1, x1, #2
+        sub     x1, x1, x9
+        ADR_L   x0, moe_rrest_item
+        bl      tp_for
+        neg     x0, x28
+        bl      q35_shift
+        str     x21, [x23]
+4:      ldr     x21, [x23]
+        ldr     x9, [x19, #XS_NEXP]
+        mul     x20, x24, x9                    // the layer's first key
+        orr     x9, x20, #(1 << 63)
+        str     x9, [x19, #XS_LIM]
+        ADR_L   x9, g_ctx
+        ldr     x22, [x9, #CTX_BUF_MSEL]        // the choices from start's on
+        add     x22, x22, x28, lsl #6
+        ldr     x27, [x9, #CTX_N_USED]
+        ldr     x25, [x19, #XS_ET]              // t
+5:      cmp     x25, x21
+        b.hs    9f
+        mov     x26, #0                         // j
+6:      add     x9, x22, x25, lsl #6
+        ldr     w23, [x9, x26, lsl #2]
+        add     w0, w20, w23
+        ldr     x9, [x19, #XS_WHERE]
+        ldr     w9, [x9, x0, lsl #2]
+        cbnz    w9, 7f
+        bl      xs_load
+        cbnz    x0, 8f
+        ldr     x9, [x19, #XS_EN]
+        ADR_L   x10, xs_eord
+        str     w23, [x10, x9, lsl #2]
+        add     x9, x9, #1
+        str     x9, [x19, #XS_EN]
+        ldr     x9, [x19, #(XS_CNTP + 8)]
+        add     x9, x9, #1
+        str     x9, [x19, #(XS_CNTP + 8)]
+7:      add     x26, x26, #1
+        cmp     x26, x27
+        b.lo    6b
+        add     x25, x25, #1
+        b       5b
+8:      mov     x21, #-1                        // no slot: no more of this layer
+9:      str     x21, [x19, #XS_ET]
+        ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #96
+        ret
+
 // void xs_report(void): a line of statistics about the prompt and its answer
 // (with --serve: of each request), whose counts then start anew
 xs_report:
@@ -1880,6 +2031,7 @@ xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the inde
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
 xs_late: .skip XS_NMAX * 4
 xs_pord: .skip XS_NMAX * 4                       // a prompt's pass: its experts, in turn
+xs_eord: .skip XS_NMAX * 4                       // xs_early: the layer's experts read, in turn
 xs_psel: .skip XS_NMAX                           // xs_run: 1: those that fn runs now
         .balign 64
 xs_gones: .skip XS_PAGES / 8                    // xs_gone: a bit for each page of the file

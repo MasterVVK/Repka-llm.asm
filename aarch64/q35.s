@@ -57,6 +57,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
+        .global q35_shift
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
@@ -1690,7 +1691,9 @@ q35_prefill:
         ADR_L   x0, norm_item
         mov     x1, x26
         bl      tp_for
-15:     MPROF   21
+15:     ldr     x0, [sp, #QF_START]             // --xs: its experts that are not in
+        bl      xs_early                        // memory, read from now on (xstore.s)
+        MPROF   21
         ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26
         bl      tp_for
@@ -2047,7 +2050,9 @@ q35_prefill:
         mov     x0, x24
         sub     x3, x20, x1
         bl      nx_plan
-22:     mov     x0, x24
+22:     ldr     x0, [sp, #QF_START]             // --xs: its experts, as on the CPU
+        bl      xs_early
+        mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lqp_npu_err
         ADR_L   x0, q35_shadd_item

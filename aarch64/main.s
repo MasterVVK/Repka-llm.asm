@@ -60,6 +60,8 @@
         .equ SRV_SLOTS, 3
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
+        .equ SRV_SYS_MIN, 8                     // before the first turn of a user, with the
+                                                // prompts on the CPU: these
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
 
 
@@ -1942,7 +1944,8 @@ _start:
 // Snapshots after more tokens are gone. A prompt that starts from none of them
 // or from SLOT_SYS or SLOT_PREV may leave one on its way (q35_cut, its slot in
 // srv_wslot; srv_snapshot counts it when the prompt is done): before its first
-// turn of a user into SLOT_SYS (the next chat's start), or, when it leaves the
+// turn of a user into SLOT_SYS (the next chat's start; SRV_SYS_MIN tokens are
+// enough on the CPU), or, when it leaves the
 // tokens in common SRV_SNAP_MIN or more after the start, at the last multiple of
 // 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
 // position 0, and no snapshots. x23-x25 as in main.
@@ -2048,9 +2051,14 @@ srv_reuse:
         b.eq    71f
         add     x15, x15, #1
         b       7b
-71:     mov     x16, #SLOT_SYS
-        cmp     x15, x13                // SRV_SNAP_MIN tokens or more, after the
-        ccmp    x15, x20, #0, hs        // start
+71:     ADR_L   x9, g_npu_on            // SRV_SYS_MIN tokens or more, after the
+        ldr     x9, [x9]                // start: every new chat begins with them.
+        mov     x16, #SRV_SYS_MIN       // (On the NPU a token costs less than its
+        cmp     x9, #0                  // share of the pass that the cut adds.)
+        csel    x9, x13, x16, ne
+        mov     x16, #SLOT_SYS
+        cmp     x15, x9
+        ccmp    x15, x20, #0, hs
         b.hi    81f
 8:      mov     x16, #SLOT_PREV         // or at the end of the common ones, if
         and     x15, x19, #~15          // it does not end there?

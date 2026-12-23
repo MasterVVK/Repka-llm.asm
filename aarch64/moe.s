@@ -25,6 +25,7 @@
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_rrest_item
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -1252,8 +1253,9 @@ iq4xs_x_kernels:
 // logits may come from the GPU too (q35_prefill posts a job per pass): when
 // gpux_rwait says they are there for every token, moe_rsel_item makes the
 // choices and weights from them, the same as moe_router_item's. A pass on the
-// NPU makes them itself (moe_nsel_item): mr_npu says for how many tokens from
-// the prompt's first one.
+// NPU makes them itself (moe_nsel_item), with the experts on disk xs_early
+// (xstore.s) after each pass: mr_npu says for how many tokens from the prompt's
+// first one.
 // In a prompt whose passes run on the NPU (nx_go) nx_select gives it the
 // experts with the most tokens (npux.s), and nx_run runs both.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
