@@ -133,15 +133,16 @@ for r in "${RUNS[@]}"; do
   [ -n "$XS0" ] && opts+=(--xs "$XS0" --xs2 "$XS1" --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55")
   opts+=("${more[@]}")
   if [ -n "$TALK" ]; then
-    DONE=124                            # timeout's, when the time is over
+    DONE="12[45]"                       # timeout's, when the time is over: 124 from GNU, 125 from uutils (Ubuntu 25.10)
     run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
     run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$ENGINE" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
   fi
+  began=$SECONDS
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
   step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
-  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc $DONE" ] || WRONG+=" $r"
+  [[ $(tail -n 1 "$OUT/$r.txt") =~ ^rc\ $DONE$ ]] && { [ -z "$TALK" ] || [ $((SECONDS - began)) -ge "$TALK_FOR" ]; } || WRONG+=" $r"
   worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"

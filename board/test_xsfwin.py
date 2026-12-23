@@ -124,8 +124,8 @@ def fresh(c):                                   # one run as the disk is, one wi
     if t.count("MB of it were in memory") != 2: bad.append("the table was not left behind twice")
     return bad
 @case
-def talk(c):                                    # a page and the model behind it, for 25 s
-    port = 8300 + os.getpid() % 500
+def talk(c, port=0):                            # a page and the model behind it, for 25 s
+    port += 8300 + os.getpid() % 500
     for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
     c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
     c.what.update(TALK=port, TALK_FOR=25, RUNS="(plain)"); c.conf.pop("ANSWERS"); got = []
@@ -139,6 +139,15 @@ def talk(c):                                    # a page and the model behind it
     c.during(say, 1, "plain")
     bad = c.finish(0, ["plain: PID", "the time to talk is over: 1 answers"])
     return bad + ([] if len(got) == 2 and b"<title>" in got[0] and got[1] == 3 else [f"not answered: {got[1:]}"]) + (["its words are in the log"] if "secret" in c.text() else [])
+@case
+def talk_uutils(c):                             # the Repka's timeout has another code for the time that is over
+    c.a.exe("timeout", '/usr/bin/timeout "$@"; r=$?; [ $r = 124 ] && r=125; exit $r'); return talk(c, 500)
+@case
+def talk_fails(c):                              # the engine does not start: that is not the end of the time
+    for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
+    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.a.exe("timeout", '/usr/bin/timeout "$@"; exit 125'); c.what.update(TALK=9300 + os.getpid() % 500, TALK_FOR=25, RUNS="(plain)", run_plain="(--xs-keep 5000)"); c.conf.pop("ANSWERS"); c.start()
+    return c.finish(1, ["not as they have to be: plain"])
 @case
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case
