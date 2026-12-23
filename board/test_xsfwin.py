@@ -158,6 +158,28 @@ def copy_clock(c):                              # the kernel has started the dis
 @case
 def copy_killed(c): copied(c); c.during(c.kill, 2, "optane"); return c.finish(-9, ["the script was killed; .*copy.xs0 is not needed any more: removed"])
 
+# all experts in memory, and swap for those that have no room there
+def swap(c):
+    c.sw, c.swaps = c.d + "/xs0.old", c.a.d + "/proc/swaps"
+    open(c.sw, "wb").write(b"x" * 8192)
+    c.a.put("proc/swaps", "Filename Type Size Used Priority\n/swapfile file 1048572 11520 -2\n")
+    c.a.exe("mkswap", 'printf SWAPSPACE2 > "$1"; echo made')
+    c.a.exe("swapon", f'[ "$1 $2" = "-p 100" ] && echo "$3 file 8 4 100" >> {c.swaps}')
+    c.a.exe("swapoff", f'grep -v "^$1 " {c.swaps} > {c.swaps}.new; mv {c.swaps}.new {c.swaps}')
+    c.what.update(SWAP=c.sw, SWAP_MIB=300, XSMEM=600, KEEP=11)
+OFF = ["xs0.old is swap from here on: 8 kB, priority 100", "xs0.old: 4 kB of it are in use", "xs0.old is no swap any more"]
+def off(c): return [] if open(c.swaps).read().count("\n") == 2 and "xs0.old" not in open(c.swaps).read() else ["the swap is still on: " + open(c.swaps).read()]
+@case
+def swap_ok(c): swap(c); c.start(); return c.finish(0, OFF + ["plain: PID [0-9]+, memory.max 2097152000, memory.swap.max 314572800", "every answer is that of"]) + off(c)
+@case
+def swap_term(c): swap(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 2, "plain"); return c.finish(143, OFF + ["stopped by TERM"]) + off(c)
+@case
+def swap_killed(c): swap(c); c.during(c.kill, 2, "plain"); time.sleep(1); return c.finish(-9, OFF) + off(c)
+@case
+def swap_refused(c): swap(c); c.a.exe("swapon", "echo 'swapon failed: Invalid argument' >&2; exit 1"); c.start(); return c.finish(1, ["swapon .*xs0.old: swapon failed: Invalid argument", "xs0.old is no swap any more"]) + off(c)
+@case
+def swap_stays(c): swap(c); c.a.exe("swapoff", "echo no >&2; exit 1"); c.start(); return c.finish(1, ["every answer is that of", "xs0.old IS STILL SWAP: swapoff "])
+
 NET = ["root@model: SoC 50 C", "the files of root@model are there: .*m.dense [0-9]+, m.xs1 [0-9]+, m.table 11520258240", "the agent is not needed any more", "seen is gone, and the connection with it"]
 @case
 def net_ok(c):

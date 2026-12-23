@@ -10,7 +10,8 @@
 # For a window that has to read a disk with known errors: WORN and WORN_MMC (the disk, mmcblk0, and its controller, mmc0),
 # WORN_MAX (MB that may be read from it), SPARE and SPARE_FAST (how many "running CQE recovery" the window may live with, in
 # all and within 10 s; the kernel gets over them by itself). Without them the first new line of a disk ends the window.
-# stay_awake is the only thing here that changes a setting of the board, and the window's end puts it back.
+# SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap.
+# stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
 # 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
 ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
@@ -194,6 +195,24 @@ net_off() { # by $OUT/net, so that keeper can do it too
   say "$d is gone, and the connection with it"
 }
 
+# Swap for one window, in a file that is there already and whose contents are not needed any more: ahead of any other swap.
+swapped() { awk -v f="$1" '$1 == f { n = 1 } END { exit !n }' "$PROC/swaps" 2>/dev/null; }     # FILE: is it in use as swap?
+swap_on() { # FILE
+  [ -f "$1" ] && ! swapped "$1" || quit 2 "$1 is no file or is swap already: not started"
+  chmod 600 "$1" && mkswap "$1" > "$OUT/swap.txt" 2>&1 || quit 1 "mkswap $1: $(tail -n 1 "$OUT/swap.txt")"
+  echo "$1" > "$OUT/swap"
+  swapon -p 100 "$1" >> "$OUT/swap.txt" 2>&1; swapped "$1" || quit 1 "swapon $1: $(tail -n 1 "$OUT/swap.txt")"
+  say "$1 is swap from here on: $(awk -v f="$1" '$1 == f { print $3 " kB, priority " $5 }' "$PROC/swaps")"
+}
+swap_off() { # by $OUT/swap, so that keeper can do it too
+  local f
+  [ -e "$OUT/swap" ] || return 0
+  read -r f < "$OUT/swap"
+  swapped "$f" && { say "$f: $(awk -v f="$f" '$1 == f { print $4 }' "$PROC/swaps") kB of it are in use"; swapoff "$f" >> "$OUT/swap.txt" 2>&1; }
+  if swapped "$f"; then say "$f IS STILL SWAP: swapoff $f"; return 1; fi
+  rm -f "$OUT/swap"; say "$f is no swap any more"
+}
+
 kill_step() { # SIGNAL: to the programs of the step's scope, which this script has started, else to PID alone
   local p
   if [ -n "$CG" ] && [ -r "$CG/cgroup.procs" ]; then for p in $(cat "$CG/cgroup.procs" 2>/dev/null); do kill "-$1" "$p" 2>/dev/null; done; fi
@@ -294,7 +313,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   for d in $DISKS; do read -r "r0[$d]" "w0[$d]" < <(sectors "$d"); done
   z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
-  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" -p MemorySwapMax=0 \
+  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" -p MemorySwapMax="${SWAP_MIB:-0}M" \
     -p RuntimeMaxSec=$((limit + 10)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
   PID=$!
   local end=$((SECONDS + limit))
@@ -351,6 +370,7 @@ the_end() {
   stop_step
   drop || rc=1
   as_it_was || rc=1
+  swap_off || rc=1
   net_off || rc=1
   if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
     kill "$WATCH" 2>/dev/null
@@ -382,6 +402,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
     if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
   done < "$OUT/made"
   as_it_was
+  swap_off
   net_off
 }
 

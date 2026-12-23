@@ -16,12 +16,13 @@
 #   EMMC_MAX          MB/s at which the eMMC may be read for 4 s (1.5 x LOAD_RATE); 0: no limit, the experts are on it
 #   COPY              a file that goes when the window ends, however it ends: experts that were copied to the eMMC for it
 #   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
+#   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
 #   FIRST_WRONG       1: a run with a wrong answer is the last one
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
-# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C,
+# res-DATE-TIME/. No service or frequency is touched, and no setting but those of AWAKE and SWAP. Guards: any sensor at 85 C,
 # MemAvailable below 1.5 GiB, new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time
 # limits, and the eMMC's own: read at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit
 # into MEM and came back page by page.
@@ -39,7 +40,7 @@ A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0
-WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -79,6 +80,7 @@ DROPPED="is not needed any more"
 [ -n "$COPY" ] && own "$COPY"
 keeper & KEEPER=$!
 [ -n "$AWAKE" ] && stay_awake "$AWAKE"
+[ -n "$SWAP" ] && swap_on "$SWAP"
 
 AT= WAS= FAST=0 PEAK=0
 emmc() { # with every look at the kernel's log: how fast the eMMC is read; what the run has in memory, into memory.txt
@@ -92,7 +94,7 @@ emmc() { # with every look at the kernel's log: how fast the eMMC is read; what 
     AT=$now WAS=$r
   fi
   [ -n "$AT" ] || { AT=$now WAS=$r; }
-  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|workingset_refault_file)$/ { s = s " " $1 " " $2 }
+  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|swapcached|workingset_refault_file|workingset_refault_anon|pswpin|pswpout)$/ { s = s " " $1 " " $2 }
     END { print t, "emmc_mb_s", v s }' "$CG/memory.stat" >> "$OUT/memory.txt" 2>/dev/null
 }
 also() { emmc; [ -n "$WHY" ] || net_look; [ -n "$WHY" ] || source_look; }
