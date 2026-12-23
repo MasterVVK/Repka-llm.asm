@@ -52,6 +52,7 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -71,6 +72,11 @@ KEEP = 1 << 13                  # request flag: the text goes on after the first
 TYPING = 1 << 18                # request flag: the start of a question that is still being typed
 PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
 TALK_S = 120                    # so long another client's chat keeps its place in the engine
+# What a text has to go on with after a place in the last one, for its tokens up to there to be the same (Engine.marks):
+ANYTHING = re.compile("")                       # after the template's last token
+TURN_END = re.compile(r"<\|im_end\|>")          # after an answer
+WORD_END = re.compile(r" |<\|im_end\|>")        # after a word of a question: a letter more would be another word
+NO_SPACE = re.compile(r"\S")                    # before a question: a space would join the line's end in one token
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
@@ -95,11 +101,12 @@ class Engine:
         if magic != MAGIC_READY:
             raise EngineGone("no ready frame from the engine")
         self.lock = threading.Lock()
+        self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
         self.waiting = 0
         self.served = 0
         self.said = ""          # the last chat's text with its answer, as the template renders them
-        self.marks = []         # places in it: (characters, the engine's tokens up to there, what must follow)
+        self.marks = []         # places in it: (characters, the engine's tokens up to there, what must follow, a regexp)
         self.owner = (None, 0)  # who asked last, and when
 
     def read(self, n):
@@ -156,7 +163,7 @@ class Engine:
 
     def known(self, text):
         """The marks that text goes on from."""
-        return [m for m in self.marks if len(text) > m[0] and text.startswith(m[2], m[0])
+        return [m for m in self.marks if len(text) > m[0] and m[2].match(text, m[0])
                 and text.startswith(self.said[:m[0]])]
 
     def run_chat(self, text, max_tokens, flags=0):
@@ -186,9 +193,9 @@ class Engine:
         if self.waiting or not self.lock.acquire(blocking=False):
             return {"read": 0, "busy": True}
         try:
+            if self.owner[0] not in (None, who) and time.monotonic() - self.owner[1] < TALK_S:
+                return {"read": 0, "busy": True}        # (every chat begins alike: a mark there is no sign of a chat of theirs)
             marks = self.known(text)
-            if not marks and self.owner[0] not in (None, who) and time.monotonic() - self.owner[1] < TALK_S:
-                return {"read": 0, "busy": True}
             done = marks[-1][0] if marks else 0
             ends = [i for i in range(start + 1, len(text)) if text[i] == " " and not text[i - 1].isspace()]
             if text[start:start + 1].strip():       # (what comes before the question)
@@ -200,21 +207,22 @@ class Engine:
             for ev in self.run_chat(text[:end], 1, TYPING):
                 if ev[0] == "error":
                     return {"read": max(done - start, 0), "error": ERRORS.get(ev[1], "engine error %d" % ev[1])}
-            self.mark(text[:end], None, ev[1]["prompt_tokens"], 0)
+            self.mark(text[:end], None, ev[1]["prompt_tokens"], 0, NO_SPACE if end == start else WORD_END)
             self.owner = (who, time.monotonic())
             return {"read": end - start, "more": end < ends[-1], "tokens": ev[1]["prompt_tokens"],
                     "ms": round(ev[1]["prompt_s"] * 1e3, 1)}
         finally:
             self.lock.release()
 
-    def mark(self, text, answer, prompt_tokens, completion_tokens):
+    def mark(self, text, answer, prompt_tokens, completion_tokens, follows=ANYTHING):
         """After run_chat: the places at the end of its text and of the answer
         (as the template renders it before the turn's end; None: when that is
-        not the text of its tokens)."""
+        not the text of its tokens). follows: what the text has to go on with
+        for its tokens to stay those of the whole."""
         self.said = text + (answer or "")
-        self.marks.append((len(text), prompt_tokens, ""))
+        self.marks.append((len(text), prompt_tokens, follows))
         if answer is not None:
-            self.marks.append((len(self.said), prompt_tokens + completion_tokens, "<|im_end|>"))
+            self.marks.append((len(self.said), prompt_tokens + completion_tokens, TURN_END))
 
     def stop(self):
         """Stops the request in progress after its current token. An engine
@@ -467,9 +475,11 @@ class Handler(BaseHTTPRequestHandler):
         kind = "chat.completion" if chat else "text_completion"
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
         t0 = time.time()
-        eng.waiting += 1
+        with eng.count:
+            eng.waiting += 1
         with eng.lock:
-            eng.waiting -= 1
+            with eng.count:
+                eng.waiting -= 1
             if self.gone():
                 self.close_connection = True
                 sys.stderr.write("%s left before its turn\n" % rid)

@@ -4,8 +4,10 @@ is the one that the same question gets when it comes whole. SERVE_CMD is a whole
 board/chat.py with --port PORT among its options; the model behind it is any of Qwen4's (a small one will do).
 
 A talk of two questions, sent whole to one chat; then typed letter by letter, a few letters a request, with a change in the
-middle of the second one; then a question that is only pasted; a question that comes while a part of it is being read, and a
-part that comes during an answer; what the server says about requests it cannot take."""
+middle of the second one; then a question that is only pasted; words that go on, change or get a line's end after they were
+read; another client that types while a talk is going on; a question that comes while a part of it is being read, and a part
+that comes during an answer; what the server says about requests it cannot take. The answers tell something only when the
+model has finite logits for the text: a small one whose vocabulary is cut says one token for ever."""
 import http.client, json, os, subprocess, sys, threading, time
 
 PORT = int(sys.argv[sys.argv.index("--port") + 1])
@@ -14,8 +16,8 @@ Q = ["Почему небо голубое? Ответь одним предло
 bad = 0
 
 
-def post(body, path="/v1/chat/completions"):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=900)
+def post(body, path="/v1/chat/completions", me="127.0.0.1"):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=900, source_address=(me, 0))
     c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
     r = c.getresponse(); b = json.loads(r.read()); c.close()
     return r.status, b
@@ -30,8 +32,8 @@ def ask(said, text):
     return r["choices"][0]["message"]["content"], r["usage"]["prompt_tokens"], r["usage"]["prompt_tokens_details"]["cached_tokens"], r["timings"]["prompt_ms"]
 
 
-def typed(said, text):
-    s, r = post({"messages": said + [user(text)], "typing": True})
+def typed(said, text, me="127.0.0.1"):
+    s, r = post({"messages": said + [user(text)], "typing": True}, me=me)
     return r if s == 200 else {"status": s, **r}
 
 
@@ -68,6 +70,15 @@ try:
     check(typed([], "")["read"] == 0 and typed([], "  \n")["read"] == 0, "nothing typed: nothing is read")
     b1 = ask([], Q[0])
     check(b1[:2] == a1[:2], f"the first question once more, whole: {b1}")
+    for part, whole in (("Почему неб ", Q[0]), ("Почему небо голубо ", Q[0]), ("Почему небо голубое?  ", Q[0]), ("П", "\n" + Q[0]), ("Почему небо ", "Почему небо\nголубое?")):
+        ask([], "Другое."); w = ask([], whole); ask([], "Другое.")             # (as nobody had typed anything)
+        r = typed([], part); b = ask([], whole)
+        check("ms" in r and b[:2] == w[:2], f"{part!r} was read, then the question is {whole[:24]!r}: {b[1]} tokens as without it ({w[1]}), the same answer")
+    a1 = ask([], Q[0]); a2 = ask(talk, Q[1])
+    r = [typed(talk + [user(Q[1]), {"role": "assistant", "content": a2[0]}], "И"), typed([], "Как дела ", "127.0.0.2"), typed([], "К", "127.0.0.2")]
+    check("busy" not in r[0] and all(x == {"object": "chat.typing", "read": 0, "busy": True} for x in r[1:]), f"another client's typing leaves a talk alone: {r}")
+    b2 = ask(talk + [user(Q[1]), {"role": "assistant", "content": a2[0]}], "И ещё?")
+    check(b2[2] >= a2[1], f"so that it goes on: {b2[2]} of {b2[1]} tokens known")
     got = []; t = threading.Thread(target=lambda: got.append(typed(talk, Q[1]))); t.start(); time.sleep(0.3)
     b2 = ask(talk, Q[1]); t.join()
     check(b2[:2] == a2[:2] and "ms" in got[0], f"the second one, sent while it was being read: the same answer, {b2[2]} of its {b2[1]} tokens known; {got[0]}")
