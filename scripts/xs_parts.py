@@ -20,7 +20,7 @@ def read_log(path, xs0, table):
     fds, store, asked, base, size = {}, [], [], None, os.path.getsize(table)
     seen = dict.fromkeys(("pread64", "madvise"), 0)
     for m in re.finditer(r"(openat|close|mmap|pread64|madvise)\(([^()]*)\)(?: = (0x[0-9a-f]+|-?\d+))?", text):
-        name, a, r = m[1], m[2].split(","), int(m[3], 0) if m[3] else None
+        name, a, r = m[1], m[2].split(","), int(m[3], 16 if m[3].startswith("0x") else 10) if m[3] else None
         if name in seen: seen[name] += 1
         if name == "openat" and r is not None and r >= 0: fds[r] = m[2].split('"')[1]
         elif name == "close": fds.pop(int(a[0]), None)
