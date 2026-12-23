@@ -1659,7 +1659,13 @@ _start:
         mov     x23, #0
         b       .Lnpu_setup
 .Lsrv_ready:
-        ADR_L   x9, gx_share            // the GPU's settings given at start
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the embedding's rows into the
+        cbz     x0, 1f                  // page cache, behind the requests
+        ADR_L   x9, xs_path             // (not with --xs: there the memory is
+        ldr     x9, [x9]                // for experts)
+        cbnz    x9, 1f
+        bl      emb_warm
+1:      ADR_L   x9, gx_share            // the GPU's settings given at start
         ldr     x0, [x9]
         ADR_L   x9, gx_check
         ldr     x1, [x9]
@@ -3020,7 +3026,9 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
-        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the last layer's times)\n"
+        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
+        .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
+        .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"
         .ascii "  --gpu-min <n>        With --gpu: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
         .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"

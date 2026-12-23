@@ -1227,7 +1227,29 @@ q35_prefill:
         neg     x0, x0
         bl      q35_shift
 7:      MPROF   15
-        ldr     x9, [sp, #QF_START]             // --gpu: a short prompt without it
+        bl      nx_ready                        // --gpu: a short prompt without it,
+        ADR_L   x9, gx_dnh_set                  // and one whose passes and experts
+        ldr     x9, [x9]                        // run on the NPU, which is faster
+        ADR_L   x10, gx_dnh                     // alone, unless the GPU is asked
+        ldr     x10, [x10]                      // for: heads of DeltaNet,
+        cmp     x9, #0
+        csel    x9, x10, xzr, ne
+        ADR_L   x10, gx_check                   // --gpu-check
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        ADR_L   x10, gx_share                   // or a share
+        ldr     x10, [x10]
+        mov     x11, #GX_SHARE_AUTO
+        eor     x10, x10, x11
+        orr     x9, x9, x10
+        ldr     x10, [sp, #QF_PASS]
+        ldr     x11, [sp, #QF_PASS2]
+        orr     x10, x10, x11
+        cmp     x10, #0
+        ccmp    x0, #0, #4, ne
+        ccmp    x9, #0, #0, ne
+        cset    x0, eq
+        ldr     x9, [sp, #QF_START]
         sub     x9, x20, x9
         bl      gpux_hold
         ldr     x9, [sp, #QF_PASS]              // the router's logits of the
@@ -2013,7 +2035,19 @@ q35_prefill:
 21:     ADR_L   x0, q35_shsel_item
         mov     x1, x2
         bl      tp_for
+        add     x9, x25, x26                    // tokens to come, and the
+        cmp     x9, x20                         // experts of all so far known:
+        b.hs    22f                             // the weights of those with the
+        ldr     x1, [sp, #QF_START]             // most for the NPU, ahead (npux.s)
+        sub     x2, x9, x1
+        ADR_L   x9, mr_npu
+        ldr     x9, [x9]
+        cmp     x9, x2
+        b.ne    22f
         mov     x0, x24
+        sub     x3, x20, x1
+        bl      nx_plan
+22:     mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lqp_npu_err
         ADR_L   x0, q35_shadd_item
