@@ -20,6 +20,7 @@ class Board:                                    # its sensors, memory and kernel
         self.put("sys/class/block/mmcblk0p1/dev", "179:1\n")
         self.put(POWER + "control", "auto\n")
         self.put(POWER + "runtime_suspended_time", "17215775\n")
+        self.mmc(150000000, 11)
         self.mem(12000)
         self.put("dmesg", OLD)
         self.exe("dmesg", f"exec cat {d}/dmesg")
@@ -37,6 +38,11 @@ class Board:                                    # its sensors, memory and kernel
     def mem(self, mib): self.put("proc/meminfo", f"MemTotal: 16000000 kB\nMemFree: 1 kB\nMemAvailable:   {mib * 1024} kB\n")
     def sectors(self, n, w): self.put(f"sys/class/block/{n}/stat", f"1 0 1000 0 1 0 {w} 0 0 0 0\n")
     def klines(self, s): self.put("dmesg", OLD + s)
+    def mmc(self, hz, crc):                         # the eMMC in debugfs, as Linux 6.1 prints it
+        self.put("sys/kernel/debug/mmc0/ios", f"clock:\t\t{hz} Hz\nactual clock:\t{hz} Hz\nvdd:\t\t18 (3.0 ~ 3.1 V)\n")
+        self.put("sys/kernel/debug/mmc0/err_stats", f"# Command Timeout Occurred:\t 8\n# Command CRC Errors Occurred:\t {crc}\n# Data Timeout Occurred:\t 0\n# Data CRC Errors Occurred:\t 0\n"
+                 "# CMDQ RED Errors:\t 0\n# Unexpected IRQ errors:\t 0\n")
+        self.put("sys/kernel/debug/clk/cclk_emmc/clk_rate", f"{hz * 99 // 100}\n")
     def control(self):
         try: return open(os.path.join(self.d, POWER, "control")).read().strip()
         except OSError: return None

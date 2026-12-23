@@ -32,16 +32,31 @@ def stopped(step): return lambda c: (c.during(lambda: c.a.klines(MMC), 0.6, step
 def ok(c):
     seen = []
     c.during(lambda: seen.append(c.a.control()), 1, "rows")
-    bad = c.finish(0, ["fe2e0000.mmc does not sleep from here on: power/control on, it was auto", "every load went without a word", "start: read by 1024 KiB", "dense: read through the page cache",
-                       "start: rc 0 .*; the controller slept 0 ms", "was the probe: removed", "power/control: auto again", "memory.max 314572800, memory.swap.max 0"])
-    return bad + ([] if seen == ["on"] else [f"power/control was {seen} during the rows"])
+    bad = c.finish(0, ["mmc0: 150000000 Hz as it has to be .the clock itself 148500000 Hz., wrong CRCs of commands since the boot 11, all errors 19", "every load went without a word", "start: read by 1024 KiB",
+                       "dense: read through the page cache", "start: rc 0 .*; the controller slept 0 ms; mmc0 at 150000000 Hz, wrong CRCs of commands 11, 0 new errors", "was the probe: removed",
+                       "memory.max 314572800, memory.swap.max 0"])
+    return bad + ([] if seen == ["auto"] else [f"power/control was {seen} during the rows"]) + (["it touched power/control"] if "power/control" in c.text() else [])
 for s in ("write", "rows", "prompt", "start", "dense"): CASES["mmc_" + s] = stopped(s)
 @case
-def awake_before(c): c.sleeps = "on"; c.a.put(POWER + "control", "on\n"); c.start(); return c.finish(0, ["it was on", "power/control: on again"])
+def clock_at_start(c): c.a.mmc(200000000, 11); c.start(); return c.finish(2, ["the clock of mmc0 is 200000000 Hz, not 150000000: not started"])
 @case
-def no_control(c): c.sleeps = None; os.remove(f"{c.a.d}/{POWER}control"); c.start(); return c.finish(2, ["power/control: n/a: not started"])
+def no_debugfs(c): shutil.rmtree(c.a.d + "/sys/kernel/debug/mmc0"); c.start(); return c.finish(2, ["the clock of mmc0 is unknown Hz, not 150000000: not started"])
 @case
-def cannot_be_set(c): os.chmod(f"{c.a.d}/{POWER}control", 0o444); c.start(); return c.finish(2, ["power/control cannot be set to on: not started"])
+def clock_back(c): c.during(lambda: c.a.mmc(200000000, 11), 0.6, "rows"); return c.finish(8, ["STOP (in|after) rows: the clock of mmc0 is 200000000 Hz, not 150000000", "was the probe: removed"])
+@case
+def an_error_more(c): c.during(lambda: c.a.mmc(150000000, 13), 0.6, "rows"); return c.finish(3, ["STOP (in|after) rows: mmc0 has counted 2 more errors", "wrong CRCs of commands 13, 2 new errors", "was the probe: removed"])
+@case
+def awake(c):                                       # AWAKE: the controller does not sleep in this window
+    seen = []; c.conf["AWAKE"] = "devices/platform/fe2e0000.mmc"
+    c.during(lambda: seen.append(c.a.control()), 1, "rows")
+    bad = c.finish(0, ["fe2e0000.mmc does not sleep from here on: power/control on, it was auto", "every load went without a word", "power/control: auto again"])
+    return bad + ([] if seen == ["on"] else [f"power/control was {seen} during the rows"])
+@case
+def awake_before(c): c.conf["AWAKE"] = "devices/platform/fe2e0000.mmc"; c.sleeps = "on"; c.a.put(POWER + "control", "on\n"); c.start(); return c.finish(0, ["it was on", "power/control: on again"])
+@case
+def no_control(c): c.conf["AWAKE"] = "devices/platform/fe2e0000.mmc"; c.sleeps = None; os.remove(f"{c.a.d}/{POWER}control"); c.start(); return c.finish(2, ["power/control: n/a: not started"])
+@case
+def cannot_be_set(c): c.conf["AWAKE"] = "devices/platform/fe2e0000.mmc"; os.chmod(f"{c.a.d}/{POWER}control", 0o444); c.start(); return c.finish(2, ["power/control cannot be set to on: not started"])
 @case
 def slept(c): c.during(lambda: (c.a.put(POWER + "runtime_suspended_time", "17215975\n"), c.a.klines(MMC)), 0.6, "rows"); return c.finish(3, ["STOP in rows: .*CQE recovery; ending it; the controller slept 200 ms"])
 @case

@@ -5,10 +5,10 @@
 # Set by the script: OUT (its directory of results), LOG, WINDOW (s), and may be set: T_START, T_STOP, COOL_MAX (C, C, s),
 # FLOOR (MiB of MemAvailable that have to stay), DISKS (block devices whose sectors a step reports), ALSO (a function
 # that sets WHY and CODE too, called with every look), WATCH (the PID of a connection, ended with the window), DROPPED
-# (what the log says of a file that is removed).
+# (what the log says of a file that is removed), MMC and CLOCK (an mmc controller, mmc0, and the clock in Hz it has to keep).
 # stay_awake is the only thing here that changes a setting of the board, and the window's end puts it back.
-# Exit codes: 1 a step failed, 2 not started, 3 the kernel's log, 5 memory, 6 temperature, 7 time, 129 / 130 / 143
-# stopped by HUP / INT / TERM.
+# Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
+# 6 temperature, 7 time, 8 the disk's clock, 129 / 130 / 143 stopped by HUP / INT / TERM.
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
 PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH=
@@ -63,6 +63,7 @@ look() { # one look of the guards; WHY and CODE when the step has to end; $1: al
   klog || { WHY="dmesg cannot be read"; CODE=3; return; }
   local b; b=$(kbad)
   [ -n "$b" ] && { WHY="the kernel's log: $(head -n 1 <<< "$b")"; CODE=3; return; }
+  mmc_look; [ -n "$WHY" ] && return
   [ -n "$ALSO" ] && $ALSO
 }
 watch_board() { # on the second board: a line every 2 s, until nobody reads them or a guard has something to say
@@ -99,6 +100,33 @@ stop_step() {
 }
 sectors() { # NAME -> sectors read and written, by the kernel's count
   local a; { read -r -a a < "$SYS/class/block/$1/stat"; } 2>/dev/null; echo "${a[2]:-0} ${a[6]:-0}"
+}
+# The clock of an mmc disk and the errors its controller has counted since the boot, both from debugfs. The eMMC of the
+# Repka Pi 5: each "running CQE recovery" is an answer to a command that came with a wrong CRC, at 200 MHz. A lower clock
+# can be set while the board runs, but the kernel goes back to 200 MHz when it has to start the disk anew.
+HZ= CRC= ERRS= ERR0=
+mmc_state() { # HZ = its clock, CRC = the wrong CRCs of commands, ERRS = all errors; empty when they cannot be read
+  HZ=$(awk '$1 == "clock:" { print $2; exit }' "$SYS/kernel/debug/$MMC/ios" 2>/dev/null)
+  read -r CRC ERRS < <(awk -F: '/^#/ { n += $2; k++ } /Command CRC/ { c = $2 + 0 } END { if (k) print c + 0, n }' "$SYS/kernel/debug/$MMC/err_stats" 2>/dev/null)
+}
+mmc_look() { # WHY and CODE when the clock is another one or an error has been added since the window's start
+  [ -n "$MMC" ] || return 0
+  mmc_state
+  if [ "$HZ" != "$CLOCK" ]; then WHY="the clock of $MMC is ${HZ:-unknown} Hz, not $CLOCK"; CODE=8; return 0; fi
+  [ -n "$ERRS" ] || { WHY="the errors of $MMC cannot be read"; CODE=3; return 0; }
+  ERR0=${ERR0:-$ERRS}
+  [ "$ERRS" = "$ERR0" ] || { WHY="$MMC has counted $((ERRS - ERR0)) more errors"; CODE=3; }
+}
+mmc_told() { # what the log says of them
+  [ -n "$MMC" ] || return 0
+  mmc_state
+  echo "; $MMC at ${HZ:-unknown} Hz, wrong CRCs of commands ${CRC:-unknown}, $((ERRS - ERR0)) new errors"
+}
+mmc_at_start() { # before anything is done
+  [ -n "$MMC" ] || return 0
+  WHY=; mmc_look
+  [ -z "$WHY" ] || quit 2 "$WHY: not started"
+  say "$MMC: $HZ Hz as it has to be (the clock itself $(rd "$SYS/kernel/debug/clk/cclk_emmc/clk_rate") Hz), wrong CRCs of commands since the boot $CRC, all errors $ERRS"
 }
 # A disk's controller that stops its clock after 50 ms without a request, and now and then does not get going again
 # when many requests wait for it at once (the eMMC of the Repka Pi 5: "running CQE recovery").
@@ -158,7 +186,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
       echo "$PID $CG" > "$OUT/step.pid"
     fi
     if [ -n "$WHY" ]; then
-      say "STOP in $name: $WHY; ending it$(slept "$z0")"
+      say "STOP in $name: $WHY; ending it$(slept "$z0")$(mmc_told)"
       stop_step
       sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
       quit $CODE "$name ended before its end"
@@ -173,7 +201,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
   sed 's/^/  | /' "$OUT/$name.txt" 2>/dev/null
   for d in $DISKS; do read -r r w < <(sectors "$d"); s+="; $d read $(((r - r0[$d]) / 2000)) MB, wrote $(((w - w0[$d]) / 2000)) MB"; done
-  s+=$(slept "$z0")
+  s+=$(slept "$z0")$(mmc_told)
   temps; avail
   say "$name: rc $STEPRC in $(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }') s; SoC $SOC C, hottest $HOT C ($HOTZ); MemAvailable $AVAIL MiB$s"
   look all
