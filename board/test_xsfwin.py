@@ -102,7 +102,7 @@ def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["
 def emmc_fast(c):                               # the dense file comes back page by page
     def fast(n=[1000]):
         for _ in range(16): n[0] += 1000000; c.a.put("sys/class/block/mmcblk0/stat", f"1 0 {n[0]} 0 1 0 0 0 0 0 0\n"); time.sleep(0.5)
-    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 100 at most"])
+    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 150 at most"])
 @case
 def low_memory(c): c.during(lambda: c.a.mem(1500), 3, "plain"); return c.finish(5, ["STOP in plain: MemAvailable 1500 MiB"])
 @case
@@ -121,6 +121,42 @@ def other_size(c): c.what["SIZES"] = f'"5 {c.what["DENSE"]}"'; c.start(); return
 def no_memory(c): c.a.mem(3000); c.start(); return c.finish(5, ["STOP before plain: MemAvailable 3000 MiB, the step may take 2000"])
 @case
 def clock(c): c.what.update(MMC="mmc0", CLOCK=150000000); c.during(lambda: c.a.mmc(200000000, 11), 3, "plain"); return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "STOP in plain: the clock of mmc0 is 200000000 Hz, not 150000000"])
+
+# the same answers from the experts' copy on the disk that has errors now and then; it goes, whatever happens
+def recovery(n, apart=20): return "".join(f"[{200 + i * apart:5d}.000000] mmc0: running CQE recovery\n" for i in range(n))
+def copied(c):
+    there = c.d + "/copy.xs0"
+    shutil.copy(c.what["XS0"], there); c.files = [there]
+    for r in c.ref: r["stop"] = True
+    c.what.update(COPY=there, FIRST_WRONG=1, EMMC_MAX=0, WORN="mmcblk0", WORN_MMC="mmc0", WORN_MAX=16000, SPARE=15, SPARE_FAST=3, RUNS="(optane emmc again)", run_optane="()", run_emmc=f"(--xs {there})", run_again="()")
+    c.what["SIZES"] = c.what["SIZES"][:-1] + f' {os.path.getsize(there)} {there}"'
+GONE = "copy.xs0 is not needed any more: removed"
+@case
+def copy_ok(c):
+    copied(c); c.conf["ANSWERS"] = 60
+    def look():                                 # is it this file that the engine reads in the second run?
+        fds = [os.readlink(f"/proc/{p}/fd/{f}") for p in family(c.p.pid) for f in (os.listdir(f"/proc/{p}/fd") if os.path.exists(f"/proc/{p}/fd") else []) if os.path.lexists(f"/proc/{p}/fd/{f}")]
+        c.seen = any(f.startswith(c.what["COPY"]) for f in fds)
+        c.a.klines(recovery(15)); c.a.mmc(200000000, 26); c.a.stat("mmcblk0", 900, 1000 + 20000000)
+    c.during(look, 2, "emmc")
+    return c.finish(0, ["optane: 0 MB read from mmcblk0", "15 of the 15 that this window may live with", "emmc: 10240 MB read from mmcblk0 in this window, 15 errors", "again: ask: .* 2 of 2 as they", "every answer is that of", GONE]) + ([] if c.seen else ["the engine has not opened the copy"])
+@case
+def copy_wrong(c): copied(c); c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["optane: ask: a wrong answer: nothing more is asked", "a wrong answer: nothing more is run", "not as they have to be: optane\n", GONE]) + (["another run"] if "== emmc" in c.text() else [])
+@case
+def copy_16(c): copied(c); c.during(lambda: c.a.klines(recovery(16)), 2, "optane"); return c.finish(3, ["STOP in optane: the disk has had 16 errors in this window, it may live with 15", GONE])
+@case
+def copy_4_at_once(c): copied(c); c.during(lambda: c.a.klines(recovery(4, 3)), 2, "optane"); return c.finish(3, ["STOP in optane: the disk has had more than 3 errors within 10 s", GONE])
+@case
+def copy_too_much(c): copied(c); c.during(lambda: c.a.stat("mmcblk0", 900, 1000 + 31300000), 2, "optane"); return c.finish(3, ["STOP in optane: 16025 MB read from mmcblk0, 16000 at most in this window", GONE])
+@case
+def copy_io_error(c): copied(c); c.during(lambda: c.a.klines(recovery(1) + "[  210.000000] I/O error, dev mmcblk0, sector 100 op 0x0:(READ)\n"), 2, "optane"); return c.finish(3, ["STOP in optane: the kernel's log: .*I/O error", GONE])
+@case
+def copy_clock(c):                              # the kernel has started the disk anew, at its own clock
+    copied(c); c.what.update(MMC="mmc0", CLOCK=150000000)
+    c.during(lambda: (c.a.klines(recovery(1)), c.a.mmc(150000000, 12), c.until("1 of the 15 that"), c.a.mmc(200000000, 12)), 2, "optane")
+    return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "1 of the 15 that this window may live with", "STOP in optane: the clock of mmc0 is 200000000 Hz, not 150000000", GONE])
+@case
+def copy_killed(c): copied(c); c.during(c.kill, 2, "optane"); return c.finish(-9, ["the script was killed; .*copy.xs0 is not needed any more: removed"])
 
 NET = ["root@model: SoC 50 C", "the files of root@model are there: .*m.dense [0-9]+, m.xs1 [0-9]+, m.table 11520258240", "the agent is not needed any more", "seen is gone, and the connection with it"]
 @case
