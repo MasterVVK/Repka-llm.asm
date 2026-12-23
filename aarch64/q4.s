@@ -63,9 +63,9 @@
         b.hi    9f
         .endm
 
-        .macro  SET_KTAB0Q4             // the Q8_0 kernels (g_wt[0] = 0 in v6, v7)
+        .macro  SET_KTAB0Q4             // the mixers' kernels
         ADR_L   x9, g_wt
-        ldr     w10, [x9]
+        ldr     w10, [x9, #(4 * WTI_MIX)]
         mov     x9, #40
         mul     x10, x10, x9
         ADR_L   x9, g_ktab
@@ -224,14 +224,26 @@ q4_validate:
         str     x10, [x9, #CTX_IS_Q4]
         str     x15, [x9, #CTX_HC_LR]
         str     x11, [x9, #CTX_Q4F]
-        mov     w10, #WT_Q6_0                   // the dense rows' type: Q8_0, or with
-        tst     w11, #Q4F_D6                    // 6-bit codes in the repacked copy
-        csel    w10, w10, wzr, ne
+        mov     w10, #WT_Q6_0                   // the dense rows' types: Q8_0, or with
+        tst     w11, #Q4F_D6                    // 6-bit codes in the repacked copy,
+        csel    w10, w10, wzr, ne               // or 5-bit ones, kind by kind
+        mov     w12, #WT_Q5_0
         ADR_L   x9, g_dense_wt
-        str     w10, [x9]
+        tst     w11, #Q4F_D5P
+        csel    w13, w12, w10, ne
+        str     w13, [x9, #(4 * WTI_PROJ)]
+        tst     w11, #Q4F_D5M
+        csel    w13, w12, w10, ne
+        str     w13, [x9, #(4 * WTI_MIX)]
+        tst     w11, #Q4F_D5S
+        csel    w13, w12, w10, ne
+        str     w13, [x9, #(4 * WTI_SH)]
+        tst     w11, #Q4F_D5O
+        csel    w13, w12, w10, ne
+        str     w13, [x9, #(4 * WTI_O)]
+        ldr     q0, [x9]
         ADR_L   x9, g_wt
-        str     w10, [x9]                       // (the fused projection, the shared
-        str     w10, [x9, #12]                  // expert, the mixers; O)
+        str     q0, [x9]
         ADR_L   x9, g_ctx
         ldr     x10, [x0, #HDR7_DESC]
         add     x10, x10, x0
@@ -412,7 +424,7 @@ q4_lo:
 // void q4_mean(float *out x0, const float *g x1, const float *hn x2, uint64
 // dim x3): out[i] = the mean over the streams s of sigmoid(g[s][i]) hn[s][i].
 // q4_mean_n: the same for i < n x4 (a multiple of 4), the streams dim apart.
-// Leaf, clobbers x0-x13, v0-v31.
+// Leaf, clobbers x0-x14, v0-v31.
 q4_mean:
         mov     x4, x3
 q4_mean_n:
@@ -427,7 +439,11 @@ q4_mean_n:
         add     x11, x10, x4
         add     x12, x11, x4
         mov     x13, #0
-1:      ldr     q16, [x1, x13]
+1:      add     x14, x13, #256                  // eight rows in pieces of n values:
+        .irp    p, 1, 5, 6, 7, 2, 10, 11, 12    // too short for the core's own
+        prfm    pldl1keep, [x\p, x14]           // prefetches
+        .endr
+        ldr     q16, [x1, x13]
         SIGMOID v16, v7
         ldr     q17, [x2, x13]
         fmul    v9.4s, v7.4s, v17.4s
@@ -1484,7 +1500,7 @@ q4_mv_item:
 
 // void q4_repack_layer(uint64 layer x0, int64 delta x1): the Q8_0 rows of
 // the layer's two mixers into the repacked copy (moe_repack, as the v6
-// matrices of the descriptor; 6-bit with Q4F_D6: g_wt)
+// matrices of the descriptor; in 6 or 5 bits by the header's flags: g_wt)
 q4_repack_layer:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -1504,7 +1520,7 @@ q4_repack_layer:
         ldr     x3, [x19, #CTX_DIM]
         lsl     x3, x3, #2
         ADR_L   x9, g_wt
-        ldr     w4, [x9]
+        ldr     w4, [x9, #(4 * WTI_MIX)]
         bl      moe_repack
         add     x9, x20, x22
         ldr     x0, [x9, #(D7_ANORM + 16)]      // up: HC dim rows of lr
@@ -1515,7 +1531,7 @@ q4_repack_layer:
         lsl     x2, x2, #2
         ldr     x3, [x19, #CTX_HC_LR]
         ADR_L   x9, g_wt
-        ldr     w4, [x9]
+        ldr     w4, [x9, #(4 * WTI_MIX)]
         bl      moe_repack
         add     x22, x22, #(D7_FNORM - D7_ANORM)
         cmp     x22, #(2 * (D7_FNORM - D7_ANORM))
@@ -1539,7 +1555,7 @@ q4_repack_final:
         ldr     x3, [x19, #CTX_DIM]
         lsl     x3, x3, #2
         ADR_L   x9, g_wt
-        ldr     w4, [x9]
+        ldr     w4, [x9, #(4 * WTI_MIX)]
         bl      moe_repack
         ldr     x9, [x19, #CTX_MMAP_BASE]
         ldr     x0, [x9, #(HDR7_FIN + 16)]
@@ -1549,7 +1565,7 @@ q4_repack_final:
         lsl     x2, x2, #2
         ldr     x3, [x19, #CTX_HC_LR]
         ADR_L   x9, g_wt
-        ldr     w4, [x9]
+        ldr     w4, [x9, #(4 * WTI_MIX)]
         bl      moe_repack
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #32
@@ -1592,7 +1608,10 @@ q4_repack_final:
         .equ    PP_GROW, 152                    // the GPU's (q4_pg_item), their rows
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
         .global q4_pf_mix_set, q4_mean4, q4_hn_item, q4_lo_item, q4_mean_item
-        .global q4_hadd_item, q4_pf_hadd_set
+        .equ    PP_AX, 160                      // the adds to the streams the next
+        .equ    PP_AW, 168                      // mixer's norms make first (q4_pf_hadd_lz):
+                                                // the rows of x (0: none), the weights'
+        .global q4_hadd_item, q4_pf_hadd_set, q4_pf_hadd_lz, q4_pf_hy_lz
 
 // void q4_pf_streams(uint64 n x0): the streams of tokens 0 .. n - 1 = their
 // rows of buf_mbx (the embeddings)
@@ -1666,13 +1685,14 @@ q4_pf_mix:
         ADR_L   x0, q4_hns_item                 // core has one
         lsl     x1, x21, #2
 1:      bl      tp_for
+        str     xzr, [x24, #PP_AX]              // (the adds are made)
         ldr     x0, [x20, #8]                   // r = down . Hn
         add     x0, x0, x22
         ldr     x1, [x19, #CTX_BUF_BHR]
         ldr     x2, [x19, #CTX_HC_LR]
         add     x2, x2, #HC
         lsl     x3, x23, #2
-        mov     x4, #0
+        mov     x4, #WTI_MIX
         bl      q4_rmm
         ADR_L   x0, q4_lo_item
         mov     x1, x21
@@ -1682,7 +1702,7 @@ q4_pf_mix:
         ldr     x1, [x19, #CTX_BUF_BHG]
         lsl     x2, x23, #2
         ldr     x3, [x19, #CTX_HC_LR]
-        mov     x4, #0
+        mov     x4, #WTI_MIX
         bl      q4_rmm
         ADR_L   x0, q4_mean_item                // the gated mean: a token an
         mov     x1, x21                         // item, QM_VALS values of a
@@ -1752,7 +1772,8 @@ q4_rmm:
         ret
 
 // void q4_hn_item(uint64 t x0): token t's normalized streams into its row of
-// buf_bhn and its q8b slot (none with PP_NOQ)
+// buf_bhn and its q8b slot (none with PP_NOQ); with PP_AX the streams += their
+// weights times x's row first (q4_hadd_lz)
 q4_hn_item:
         stp     x29, x30, [sp, #-64]!
         stp     x19, x20, [sp, #16]
@@ -1764,7 +1785,10 @@ q4_hn_item:
         mul     x22, x20, x21
         lsl     x22, x22, #4                    // the token's [HC][dim] offset
         mov     x23, #0
-1:      mul     x24, x23, x21
+1:      mov     x0, x20
+        mov     x1, x23
+        bl      q4_hadd_lz
+        mul     x24, x23, x21
         lsl     x24, x24, #2
         ldr     x0, [x19, #CTX_BUF_BHN]
         add     x0, x0, x22
@@ -1884,7 +1908,8 @@ q4_mean_item:
 
 // void q4_hns_item(uint64 i x0): q4_hn_item for stream s = i mod HC of token
 // t = i / HC alone: its normalized row and its part of the token's q8b slot
-// (none with PP_NOQ); the blocks are independent: the same bytes.
+// (none with PP_NOQ); the blocks are independent: the same bytes. With PP_AX
+// the add to the stream first (q4_hadd_lz).
         .if     HC != 4
         .error  "q4_hns_item: 4 streams a token"
         .endif
@@ -1895,8 +1920,10 @@ q4_hns_item:
         ADR_L   x19, g_ctx
         lsr     x20, x0, #2                     // t
         ldr     x21, [x19, #CTX_DIM]
-        and     x9, x0, #3
-        mul     x22, x9, x21                    // the stream's first element
+        and     x1, x0, #3
+        mul     x22, x1, x21                    // the stream's first element
+        mov     x0, x20
+        bl      q4_hadd_lz
         mul     x9, x20, x21
         lsl     x9, x9, #2                      // t's [HC][dim]: element 4 t dim
         add     x9, x9, x22
@@ -2217,6 +2244,62 @@ q4_pf_hadd_set:
         str     x12, [x9, #PP_X]
         ret
 
+// void q4_pf_hadd_lz(uint64 B x0, uint64 pos0 x1, const float *inj x2):
+// q4_pf_hadd left to the norms of the MLP's mixer, the next to run (q4_pf_mix
+// for the same tokens): O and the experts sweep the streams out of the
+// caches, so the add and the norm in turn read them from memory once and not
+// twice, a stream an item. Each value's operations are q4_pf_hadd's. Leaf.
+q4_pf_hadd_lz:
+        ADR_L   x9, q4pp
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_BUF_BXB]
+        stp     x11, x2, [x9, #PP_AX]
+        ret
+
+// void q4_hadd_lz(uint64 t x0, uint64 s x1): with PP_AX, stream s of token t
+// (PP_HROW) += its weight PP_AW[t][s] times its row of PP_AX (dim, a multiple
+// of 16). Leaf, clobbers x9-x15, v0-v7, v16.
+q4_hadd_lz:
+        ADR_L   x9, q4pp
+        ldp     x10, x11, [x9, #PP_AX]
+        cbz     x10, 2f
+        ldr     x9, [x9, #PP_HROW]
+        ADR_L   x12, g_ctx
+        ldr     x12, [x12, #CTX_DIM]
+        mul     x13, x0, x12
+        add     x10, x10, x13, lsl #2
+        add     x9, x9, x13, lsl #4
+        mul     x13, x1, x12
+        add     x9, x9, x13, lsl #2
+        add     x11, x11, x0, lsl #4
+        ldr     s0, [x11, x1, lsl #2]
+1:      ldp     q1, q2, [x9]
+        ldp     q3, q4, [x9, #32]
+        prfm    pstl1keep, [x9, #768]
+        prfm    pldl1keep, [x10, #768]
+        ldp     q5, q6, [x10], #32
+        ldp     q7, q16, [x10], #32
+        fmla    v1.4s, v5.4s, v0.s[0]
+        fmla    v2.4s, v6.4s, v0.s[0]
+        fmla    v3.4s, v7.4s, v0.s[0]
+        fmla    v4.4s, v16.4s, v0.s[0]
+        stp     q1, q2, [x9], #32
+        stp     q3, q4, [x9], #32
+        subs    x12, x12, #16
+        b.ne    1b
+2:      ret
+
+// void q4_pf_hy_lz(uint64 n x0): q4_pf_hy left to the norms of the next
+// layer's attention mixer, as q4_pf_hadd_lz: for the CPU's passes with one
+// more layer to run and no PLE before its mixer
+q4_pf_hy_lz:
+        ADR_L   x9, q4pp
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_BUF_MBX]
+        ldr     x12, [x10, #CTX_BUF_INJF]
+        stp     x11, x12, [x9, #PP_AX]
+        ret
+
 // void q4_pf_hy(uint64 n x0): the streams of tokens 0 .. n - 1 += their MLP
 // mixer's weights (buf_injf) times their rows of buf_mbx (the MLP's output)
 q4_pf_hy:
@@ -2267,7 +2350,7 @@ q4_hadd_item:
         ret
 
 // void q4_pf_final(uint64 n x0): the final mixer of token n - 1's streams
-// into buf_x (q4_final)
+// into buf_x (q4_final): the head's input (mtp_log)
 q4_pf_final:
         stp     x29, x30, [sp, #-16]!
         ADR_L   x9, g_ctx
@@ -2283,6 +2366,8 @@ q4_pf_final:
         subs    x3, x3, #32
         b.ne    1b
         bl      q4_final
+        mov     x0, #0
+        bl      mtp_log
         ldp     x29, x30, [sp], #16
         ret
 
@@ -2799,7 +2884,8 @@ q4_sigt_lanes: .word 0, 1, 2, 3
         .bss
         .balign 8
         .global g_dense_wt
-g_dense_wt: .skip 8                     // v7: g_wt's number of the trunk's dense rows
+g_dense_wt: .skip 16                    // v7: g_wt's first four numbers for the trunk's
+                                        // dense rows (WTI_*)
         .balign 64
 q4_sigt:        .skip   65536 * 4               // sigmoid of every fp16 pattern (q4_sigt_fill)
 q4_sigt_ok:     .skip   8
@@ -2807,7 +2893,7 @@ q4_sigt_ok:     .skip   8
         .p2align 3
 q4_mvp: .skip   48
 q4_mxp: .skip   24                              // q4_mix's items: the norm's weights, out; q4_add's y
-q4pp:   .skip   160
+q4pp:   .skip   176
 q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
                                                 // value, the indexer's); a zero pair ends them
 q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)

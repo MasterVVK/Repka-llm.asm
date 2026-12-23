@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""ask.py REF.json LOGITS CPUS ENGINE ARGS...: one `asm-llm --serve` process on these CPUs answers the prompts of REF.json one
+after another; each answer's tokens and the logits after the prompt are compared with those written there.
+
+REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "logits_md5", "n" (tokens to ask for, else as
+many as the answer has), "strict": false (a reference from another way of computing: what differs is only told) and
+"from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike).
+LOGITS: a file for --dump-logits, written anew by every prompt and removed at the end.
+Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine.
+"""
+import hashlib, json, os, struct, subprocess, sys, time
+
+if len(sys.argv) < 5: sys.exit(__doc__)
+REF, LOGITS, CPUS, ENGINE = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4:]
+READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
+AS_IDS, FROM0 = 1 << 16, 1 << 14                # flags of a request: its text is token IDs, u32 each; from position 0
+
+
+def say(*a): print(*a, flush=True)
+
+
+def cpus(s): return {c for p in s.split(",") for a, _, b in [p.partition("-")] for c in range(int(a), int(b or a) + 1)}
+
+
+def read(n):
+    b = p.stdout.read(n)
+    if len(b) != n: sys.exit(f"ask: the engine has ended, rc {p.wait()}")
+    return b
+
+
+def u32(n): return struct.unpack(f"<{n}I", read(4 * n))
+
+
+def ask(ids, n, flags):
+    d = struct.pack(f"<{len(ids)}I", *ids)
+    p.stdin.write(struct.pack("<4sIII", b"REQ1", len(d), n, AS_IDS | flags) + d)
+    p.stdin.flush()
+    out, text, at = [], b"", []
+    while True:
+        t, k = u32(2)
+        if t == ERROR: return None, k, None, None
+        if t == END:
+            np, ng, tp, tg, npu, cached = struct.unpack("<IIQQII", read(32))
+            return out, text, at, dict(stop=k, prompt=np, tokens=ng, prompt_s=tp / 1e9, decode_s=tg / 1e9, cached=cached)
+        text += read(k)
+        out.append(t)
+        at.append(time.monotonic())
+
+
+t0 = time.monotonic()
+on = (lambda: os.sched_setaffinity(0, cpus(CPUS))) if CPUS != "all" else None
+try: p = subprocess.Popen(ENGINE + ["--serve", "--dump-logits", LOGITS], stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=on)
+except OSError as e: say(f"ask: {e}"); sys.exit(2)
+if CPUS != "all": os.sched_setaffinity(0, {min(os.sched_getaffinity(0) - cpus(CPUS) or {3})})     # not among the engine's
+magic, vocab, ctx, npu, _, threads = u32(6)
+if magic != READY: sys.exit("ask: no ready frame")
+say(f"ask: ready after {time.monotonic() - t0:.1f} s, context {ctx}, {threads} threads")
+wrong = 0
+for r in REF:
+    want, strict = r["answer"], r.get("strict", r.get("prompt_path", "cpu") == "cpu")
+    want = want[:r.get("n", len(want))]
+    if os.path.exists(LOGITS): os.remove(LOGITS)
+    got, text, at, end = ask(r["prompt"], len(want), FROM0 if r.get("from0") else 0)
+    if got is None: say(f"ask: {r['name']}: the engine refuses it, error {text}"); wrong += 1; continue
+    # the stop token may be counted in the reference and is not sent by --serve
+    same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+    full = same == len(got) and (same == len(want) or (end["stop"] == 0 and same == len(want) - 1))
+    md5 = hashlib.md5(open(LOGITS, "rb").read()).hexdigest() if os.path.exists(LOGITS) else "none"
+    lg = "" if "logits_md5" not in r else ", logits as they have to be" if md5 == r["logits_md5"] else f", OTHER LOGITS {md5}"
+    if strict and (not full or "OTHER" in lg): wrong += 1
+    gaps = sorted(b - a for a, b in zip(at, at[1:]))
+    s = f"all {len(got)} tokens as they have to be" if full else f"{'OTHER TOKENS' if strict else 'other tokens'} from number {same} of {len(want)}"
+    say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known) in {end['prompt_s']:.2f} s, "
+        f"answer {end['tokens']} in {end['decode_s']:.2f} s = {(end['tokens'] - 1) / max(end['decode_s'], 1e-9):.2f} a second"
+        + (f", the longest wait for one {gaps[-1] * 1000:.0f} ms" if gaps else ""))
+    for line in text.decode("utf-8", "replace").split("\n"): say("  > " + line)
+    if not full: say("ask: tokens " + ",".join(map(str, got)))
+p.stdin.close()
+rc = p.wait()
+if os.path.exists(LOGITS): os.remove(LOGITS)
+say(f"ask: the engine ended with rc {rc}; {len(REF) - wrong} of {len(REF)} as they have to be")
+sys.exit(1 if wrong or rc else 0)

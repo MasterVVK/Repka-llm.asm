@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Runs xsfwin.sh here: the engine under QEMU on a small model, on a board of fakeboard.py; one case for each answer that
+is not right and each way to end early. The cases net_...: its files but xs0 come from another board (netdisk.py), which is
+this host with sensors of its own.
+
+  test_xsfwin.py WORK_DIR QEMU ENGINE PLE PREFIX REF.json MODEL.asmbin RECIPE PLE.sums [CASE...]
+      PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py); RECIPE.xsr, .xs0:
+      MODEL's recipe and its first store; PLE.sums: netsums.py's of "table=PLE:4096"
+"""
+import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, zlib
+from fakeboard import Board, Window, run_all
+
+WORK, QEMU, ENGINE, PLE, PREFIX, REF, MODEL, RECIPE, SUMS = (os.path.abspath(p) for p in sys.argv[1:10])
+ONLY, HERE = sys.argv[10:], os.path.dirname(os.path.abspath(__file__))
+MMC = "[  200.000000] mmc0: running CQE recovery\n"
+NUMBER = itertools.count()
+NAMES = ["xsfwin.sh", "guard.sh", "ask.py", "window.conf", "ask.json", "asm-llm-xs"]
+
+
+class Full(Window):
+    script = "xsfwin.sh"
+
+    def __init__(self, name):
+        super().__init__(WORK, name)
+        for f in NAMES[:3]: shutil.copy(os.path.join(HERE, f), self.pkg)
+        with open(self.pkg + "/asm-llm-xs", "w") as f: f.write(f'#!/bin/bash\nexec {QEMU} -cpu max {ENGINE} "$@"\n')
+        os.chmod(self.pkg + "/asm-llm-xs", 0o755)
+        self.a.disk("/dev/nvme0n1p1 ext4", 1, "259:1")
+        self.a.exe("findmnt", 'case "$*" in */optane*) echo /dev/nvme0n1p1 ext4;; *) echo /dev/mmcblk0p1 ext4;; esac')
+        self.a.exe("mountpoint", 'case "$*" in */optane*) echo 259:1;; *) echo 179:1;; esac')
+        first = json.load(open(REF))[0]
+        self.ref = [dict(first, n=3, answer=list(first["answer"])), dict(first, name="again", n=2)]
+        self.what = dict(DENSE=PREFIX + ".dense.asmbin", XS0=PREFIX + ".xs0", XS1=PREFIX + ".xs1", PLE=PLE, ASK="ask.json", XSMEM=107, KEEP=11,
+                         LOAD_RATE=1000, LOAD_BYTES=300000000, MEM=2000, RUNS="(plain one)", run_plain="()", run_one="(--xs-threads 1)")
+        self.what["SIZES"] = '"' + " ".join(f"{os.path.getsize(self.what[f])} {self.what[f]}" for f in ("DENSE", "XS0", "XS1", "PLE")) + '"'
+        cpu = 4 + 4 * (next(NUMBER) % (os.cpu_count() // 4 - 1))                 # four of its own for each case
+        self.conf.update(MNT0="/optane", AWAKE="devices/platform/fe2e0000.mmc", ANSWERS=70, A76=f"{cpu}-{cpu + 3}")
+
+    more, names = (), NAMES
+
+    def trial(self, probe):                     # netwin.sh instead of the engine's window
+        self.net()
+        self.script, self.names, self.what["PROBE"] = "netwin.sh", ["netwin.sh", "guard.sh", "netprobe.py", "window.conf"], f"({probe})"
+        for f in ("netwin.sh", "netprobe.py"): shutil.copy(os.path.join(HERE, f), self.pkg)
+
+    def net(self, rate=2000, **what):           # the second disk is another board, b
+        self.b, self.mnt, self.more = Board(self.d + "/b"), self.d + "/seen", ("netdisk.py", "netserve.py", "m.xsr", "files.sums", "known_hosts")
+        for f in self.more[:2]: shutil.copy(os.path.join(HERE, f), self.pkg)
+        shutil.copy(RECIPE + ".xsr", self.pkg + "/m.xsr")
+        shutil.copy(SUMS, self.pkg + "/files.sums")
+        open(self.pkg + "/known_hosts", "w").write("none\n")
+        self.a.exe("ssh", f'''while [[ $1 == -* ]]; do case $1 in -o|-c) shift 2;; *) shift;; esac; done
+[ "$1" = root@model ] || exit 99; shift
+[ -e {self.b.d}/refuse ] && {{ echo "Host key verification failed." >&2; exit 255; }}
+export SYS={self.b.d}/sys PROC={self.b.d}/proc PATH={self.b.d}/bin:$PATH
+case "$*" in *netdisk.py*) echo $$ > {self.b.d}/files.pid;; *) echo $$ > {self.b.d}/watch.pid;; esac
+exec bash -c "$*"''')
+        m = self.mnt
+        self.what.update(MNT1="", SRC="root@model", NET=m, DENSE=m + "/m.dense", XS0=RECIPE + ".xs0", XS1=m + "/m.xs1", PLE=m + "/m.table", LOAD_RATE=rate, NETFILES='"' + " ".join(self.more) + '"',
+                         NETARGS=f"(--rate {rate} --recipe m.xsr --model {MODEL} --sums files.sums --file m.dense=dense --file m.xs1=xs1 --file m.table=table:{PLE})")
+        size = {f: os.path.getsize(p) for f, p in (("DENSE", RECIPE + ".dense.asmbin"), ("XS0", RECIPE + ".xs0"), ("XS1", RECIPE + ".xs1"), ("PLE", PLE))}
+        self.what["SIZES"] = '"' + " ".join(f"{n} {self.what[f]}" for f, n in size.items()) + '"'
+        self.what.update(what)
+        os.environ["NETDISK_NUMPY"] = os.path.join(HERE, "../scripts")
+
+    def pid(self, n): return int(open(f"{self.b.d}/{n}.pid").read())
+    def finish(self, code, needs, stays=False):
+        bad = super().finish(code, needs, stays)
+        if self.more and self.mnt in open("/proc/mounts").read(): bad.append("the directory is still mounted")
+        if self.more and os.path.exists(self.mnt): bad.append("the directory is still there")
+        return bad
+
+    def start(self):
+        open(self.pkg + "/window.conf", "w").write("".join(f"{k}={v}\n" for k, v in self.what.items()))
+        json.dump(self.ref, open(self.pkg + "/ask.json", "w"))
+        self.sums(self.names + list(self.more))
+        super().start()
+
+
+CASES = {}
+def case(f): CASES[f.__name__] = f; return f
+@case
+def ok(c): c.start(); return c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as .*known", "one: ask: .* 2 of 2 as they", "plain: the eMMC was read at 0 MB/s at most; anon [0-9]+ file", "every answer is that of", "memory.max 2097152000, memory.swap.max 0"])
+@case
+def from0(c):                                   # a prompt that goes on from the last answer, and the same from position 0
+    p6 = c.ref[0]; more = dict(name="more", prompt=p6["prompt"] + p6["answer"][:3] + [1286], answer=[0, 0], strict=False)
+    c.ref = [p6, more, p6, dict(more, name="fresh", from0=True)]; c.what["RUNS"] = "(plain)"; c.start()
+    bad = c.finish(0, ["more: .*; prompt 10 tokens [(][1-9][0-9]* known[)]", "fresh: .*; prompt 10 tokens [(]0 known[)]"])
+    told = re.findall("ask: tokens (.*)", c.text())
+    return bad + ([] if len(told) == 2 and told[0] == told[1] else [f"not the same tokens: {told}"])
+@case
+def other_token(c): c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["plain: ask: p6: OTHER TOKENS from number 1 of 3", "one: ask: .* 1 of 2 as they", "not as they have to be: plain one"])
+@case
+def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(1, ["again: all 2 tokens as they have to be, OTHER LOGITS", "not as they have to be: plain"])
+@case
+def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
+@case
+def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
+@case
+def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["STOP in plain: the kernel's log: .*CQE recovery"])
+@case
+def emmc_fast(c):                               # the dense file comes back page by page
+    def fast(n=[1000]):
+        for _ in range(16): n[0] += 1000000; c.a.put("sys/class/block/mmcblk0/stat", f"1 0 {n[0]} 0 1 0 0 0 0 0 0\n"); time.sleep(0.5)
+    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 100 at most"])
+@case
+def low_memory(c): c.during(lambda: c.a.mem(1500), 3, "plain"); return c.finish(5, ["STOP in plain: MemAvailable 1500 MiB"])
+@case
+def hot(c): c.during(lambda: c.a.temp(1, 86), 3, "plain"); return c.finish(6, ["STOP in plain: bigcore0-thermal at 86 C"])
+@case
+def slow(c): c.conf["ANSWERS"] = -15; c.start(); return c.finish(7, ["STOP in plain: over its 5 s"])
+@case
+def killed(c): c.during(c.kill, 3, "plain"); return c.finish(-9, [])
+@case
+def term(c): c.during(lambda: c.p.send_signal(signal.SIGTERM), 3, "plain"); return c.finish(143, ["stopped by TERM"])
+@case
+def no_file(c): c.what["SIZES"] = '"1 /nowhere/x"'; c.start(); return c.finish(2, ["/nowhere/x: no file, not 1 bytes: not started"])
+@case
+def other_size(c): c.what["SIZES"] = f'"5 {c.what["DENSE"]}"'; c.start(); return c.finish(2, ["dense.asmbin: [0-9]+, not 5 bytes: not started"])
+@case
+def no_memory(c): c.a.mem(3000); c.start(); return c.finish(5, ["STOP before plain: MemAvailable 3000 MiB, the step may take 2000"])
+@case
+def clock(c): c.what.update(MMC="mmc0", CLOCK=150000000); c.during(lambda: c.a.mmc(200000000, 11), 3, "plain"); return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "STOP in plain: the clock of mmc0 is 200000000 Hz, not 150000000"])
+
+NET = ["root@model: SoC 50 C", "the files of root@model are there: .*m.dense [0-9]+, m.xs1 [0-9]+, m.table 11520258240", "the agent is not needed any more", "seen is gone, and the connection with it"]
+@case
+def net_ok(c):
+    c.net(); c.start()
+    return c.finish(0, NET + ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as", "plain: from root@model: m.dense: [0-9]+ reads, 2[67][0-9].* MB", "one: from root@model: m.xs1: ",
+                              "from root@model: m.table: [0-9]+ reads, .* half within", "every answer is that of"])
+@case
+def net_dies(c): c.net(rate=60); c.during(lambda: os.kill(c.pid("files"), signal.SIGKILL), 2, "plain"); return c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: the connection has ended"])
+@case
+def net_watch_dies(c): c.net(rate=60); c.during(lambda: os.kill(c.pid("watch"), signal.SIGKILL), 2, "plain"); return c.finish(8, NET + ["STOP in plain: the connection to root@model has ended"])
+@case
+def net_hangs(c):                               # nothing comes any more: an error for the engine, not a wait without an end
+    c.net(rate=60); c.conf["NETDISK_LIMIT"] = 3
+    pid = []
+    c.during(lambda: (pid.append(c.pid("files")), [os.kill(p, signal.SIGSTOP) for p in family(pid[0])]), 2, "plain")
+    bad = c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: no answer for 3 s"])
+    for p in family(pid[0]):
+        try: os.kill(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+    return [b for b in bad if "still running" not in b]
+@case
+def net_mmc_there(c): c.net(rate=60); c.during(lambda: c.b.klines(MMC), 2, "plain"); return c.finish(3, NET + ["STOP in plain: root@model: the kernel's log: .*CQE recovery"])
+@case
+def net_mmc_here(c): c.net(rate=60); c.during(lambda: c.a.klines(MMC), 2, "plain"); return c.finish(3, NET + ["STOP in plain: the kernel's log: .*CQE recovery"])
+@case
+def net_term(c): c.net(rate=60); c.during(lambda: c.p.send_signal(signal.SIGTERM), 2, "plain"); return c.finish(143, NET + ["stopped by TERM"])
+@case
+def net_killed(c): c.net(rate=60); c.during(c.kill, 2, "plain"); time.sleep(3); return c.finish(-9, NET)
+@case
+def net_refused(c): c.net(); c.a.put("../b/refuse", ""); c.start(); return c.finish(8, ["root@model: Host key verification failed.: not started"])
+@case
+def net_denied(c):                              # as AppArmor does it for a place that is not in fusermount3's profile
+    no = 'audit: type=1400 audit(1.1:2): apparmor="DENIED" operation="mount" info="failed mntpnt match" error=-13 profile="fusermount3" name="/seen/"'
+    c.net(); c.a.exe("fusermount3", f"echo '[  200.000000] {no}' >> {c.a.d}/dmesg; echo 'fusermount3: mount failed: Permission denied' >&2; exit 1"); c.start()
+    return c.finish(8, ["the files of root@model: BAD .*seen cannot be mounted: fusermount3: mount failed: Permission denied; the kernel: .*" + re.escape(no) + ": not started", "seen is gone"])
+@case
+def net_no_model(c): c.net(); c.what["NETARGS"] = c.what["NETARGS"].replace(MODEL, "/nowhere/m.asmbin"); c.start(); return c.finish(8, ["the files of root@model: BAD the connection has ended: not started"])
+@case
+def net_in_use(c): c.net(); os.makedirs(c.mnt); open(c.mnt + "/mine", "w").write("x"); c.start(); bad = c.finish(2, ["is not an empty directory: not started"]); return [b for b in bad if "still there" not in b] + ([] if os.path.exists(c.mnt + "/mine") else ["it was touched"])
+@case
+def net_wrong_byte(c):                          # a piece that is not the recipe's: the engine never sees it
+    c.net(rate=60)
+    r = bytearray(open(RECIPE + ".xsr", "rb").read())
+    n, at = struct.unpack_from("<I", r, 64)[0], struct.unpack_from("<Q", r, 80)[0]
+    i = [i for i in range(n) if r[at + 64 * i + 22] & 1][-1]                # the last piece of the dense file: another sum
+    struct.pack_into("<I", r, at + 64 * i + 36, 12345)
+    struct.pack_into("<I", r, 12, zlib.crc32(memoryview(r)[16:]))
+    open(c.pkg + "/m.xsr", "wb").write(r)
+    c.start(); return c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: m.dense: wrong bytes in the [0-9]+ at"])
+
+@case
+def trial(c):
+    c.trial("100 m.dense m.xs1 m.table"); c.start()
+    return c.finish(0, NET + ["m.dense: 10[0-9] MB in", "m.xs1: 6[01] MB past the page cache in", "m.table: 16 pages at once 1[78][0-9] times, 12 times a second: half within", "netdisk.py used [0-9]+ ms of a CPU; [0-9]+ kB",
+                              "read: from root@model: m.table: [0-9]+ reads", "everything came as it has to be"])
+@case
+def trial_dies(c): c.trial("100 m.dense m.xs1 m.table"); c.during(lambda: os.kill(c.pid("files"), signal.SIGKILL), 3, "read"); return c.finish(8, NET + ["STOP (in|after) read: the files of root@model: the connection has ended"])
+
+
+def family(pid):                                # a process and those it has started
+    out, all_ = [pid], [l.split() for l in subprocess.run(["ps", "-eo", "pid,ppid"], capture_output=True, text=True).stdout.splitlines()[1:]]
+    for p in out: out += [int(a) for a, b in all_ if int(b) == p]
+    return out
+
+os.makedirs(WORK, exist_ok=True)
+run_all(Full, CASES, ONLY, workers=5)
