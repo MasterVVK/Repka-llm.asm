@@ -228,6 +228,7 @@ _start:
         FLAG    flg_xskeep, .Lopt_xskeep
         FLAG    flg_xsawake, .Lopt_xsawake
         FLAG    flg_xsguess, .Lopt_xsguess
+        FLAG    flg_xsidle, .Lopt_xsidle
         FLAG    flg_loadrate, .Lopt_xsrate
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
@@ -448,7 +449,7 @@ _start:
         ADR_L   x1, xs_path
         str     x0, [x1, #8]
         b       .Lnext
-        .irp    o, mem, thr, check, keep, rate, awake
+        .irp    o, mem, thr, check, keep, rate, awake, idle
 .Lopt_xs\o: NEXT_ARG x0
         bl      parse_u64
         ADR_L   x1, xs_opt_\o
@@ -1733,6 +1734,7 @@ _start:
         mov     x2, #24
         bl      sys_write_all
 .Lsrv_loop:
+        bl      xs_idle                 // --xs-idle: until a request waits
         mov     x0, #0                  // up to the 'R' of a header (a stop
         ADR_L   x1, srv_hdr             // byte that came after the end is
         mov     x2, #1                  // dropped here)
@@ -2726,6 +2728,21 @@ srv_emit:
 // uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
 // client left, or a stop string of serve.py came out), which is read; 0 else
 srv_stopped:
+        stp     x29, x30, [sp, #-16]!
+        bl      srv_waiting
+        cbz     x0, 9f
+        mov     x0, #0
+        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
+        mov     x2, #1
+        SYSCALL SYS_read
+        mov     x0, #1
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// uint64 srv_waiting(void) -> 1 when stdin has something to read or has ended,
+// else 0
+        .global srv_waiting
+srv_waiting:
         stp     x29, x30, [sp, #-32]!
         str     xzr, [sp, #16]          // struct pollfd: fd 0, POLLIN
         mov     w0, #1
@@ -2737,15 +2754,8 @@ srv_stopped:
         mov     x4, #0
         SYSCALL SYS_ppoll
         cmp     x0, #1
-        b.lt    8f
-        mov     x0, #0
-        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
-        mov     x2, #1
-        SYSCALL SYS_read
-        mov     x0, #1
-        b       9f
-8:      mov     x0, #0
-9:      ldp     x29, x30, [sp], #32
+        cset    x0, ge
+        ldp     x29, x30, [sp], #32
         ret
 
 // void hold_wait(const char *path x0): --hold, after the load and every setup
@@ -2959,6 +2969,7 @@ flg_xscheck: .asciz "--xs-check"
 flg_xskeep: .asciz "--xs-keep"
 flg_xsawake: .asciz "--xs-awake"
 flg_xsguess: .asciz "--xs-guess"
+flg_xsidle: .asciz "--xs-idle"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
@@ -3100,6 +3111,9 @@ msg_usage:
         .ascii "                       that holds just these\n"
         .ascii "  --xs-guess <n>       With --xs and --mtp-spec: up to n experts (1-8) that a layer of an answer will miss are\n"
         .ascii "                       guessed and read before the layer names them (default: 0)\n"
+        .ascii "  --xs-idle <n>        With --xs and --serve: while no request waits, the most popular experts take the places of\n"
+        .ascii "                       those that the last n passes did not use (default 0: never), so that a question about\n"
+        .ascii "                       something else finds more of its experts in memory\n"
         .ascii "  --xs-awake <ms>      With --xs2: 4 KiB of the second disk read after so many ms without a row of the n-gram table to\n"
         .ascii "                       ask for, while a prompt or an answer is made: for a disk whose controller falls asleep\n"
         .ascii "                       between them (default 0: never)\n"

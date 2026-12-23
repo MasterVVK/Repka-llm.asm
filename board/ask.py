@@ -6,7 +6,8 @@ REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "lo
 many as the answer has), "strict": false (a reference from another way of computing: what differs is only told),
 "from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike) and
 "stop": true (when its answer is wrong nothing more is asked) and
-"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer).
+"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer) and
+"wait": s (so many seconds without a question before this one, as when a person reads and writes).
 For a prompt on the NPU, whose fp16 gives other logits than the CPU: "cpu": true (this one on the CPU in spite of --npu),
 "keep": F (its logits stay in the file F beside LOGITS, for this run and the next ones), "as": F (its logits have to be
 those of F, bit for bit) and "near": [F, d] (the KL divergence of its next token's distribution from F's is told, more
@@ -89,6 +90,7 @@ for r in REF:
     want, strict = r["answer"], r.get("strict", r.get("prompt_path", "cpu") == "cpu")
     want = want[:r.get("n", len(want))]
     if os.path.exists(LOGITS): os.remove(LOGITS)
+    time.sleep(r.get("wait", 0))
     got, text, at, end = ask(r["prompt"], len(want), (FROM0 if r.get("from0") else 0) | (ON_CPU if r.get("cpu") else 0))
     if got is None: say(f"ask: {r['name']}: the engine refuses it, error {text}"); wrong += 1; continue
     # the stop token may be counted in the reference and is not sent by --serve

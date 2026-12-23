@@ -132,7 +132,7 @@
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
-        .global xs_opt_awake, xs_awake, xs_fail, xs_pread, xs_load
+        .global xs_opt_awake, xs_awake, xs_fail, xs_load, xs_opt_idle, xs_idle
         .global xs_parse_cpus, xs_warm, xs_gone
 
 // void xs_open(void): for a model whose experts are in store files: the files
@@ -606,6 +606,118 @@ xs_pread:
 2:      mov     x0, #0
         ret
 3:      mov     x0, #-1
+        ret
+
+// void xs_idle(void): --serve with --xs-idle n, while no request waits: the
+// next question may be about anything, and an answer has left its own experts in
+// memory. Those that none of the last n passes used get the scores that they had
+// at the start, by popularity, and the most popular ones that are missing take
+// the slots of the least popular ones, until all are right or a request comes
+// (srv_waiting). Only from the first disk; no report counts these reads.
+xs_idle:
+        ADR_L   x9, xs_opt_idle
+        ldr     x10, [x9]
+        ADR_L   x9, xs_st
+        ldr     x11, [x9, #XS_NL]
+        cmp     x10, #0
+        ccmp    x11, #0, #4, ne
+        b.ne    1f
+        ret
+1:      stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        mov     x19, x9
+        ldr     x20, [x19, #XS_KEYS]
+        ldr     x21, [x19, #XS_ORDER]
+        mov     x24, #0                         // how many were read
+        str     xzr, [x19, #XS_LIM]             // (no prompt: any slot)
+        ucvtf   s3, x10
+        ldr     s0, [x19, #XS_NOW]
+        fsub    s3, s0, s3                      // a use after this one counts
+        ucvtf   s0, x20                         // the others: xs_fill's scores
+        fmov    s1, #1.0
+        fadd    s0, s0, s1
+        ldr     x9, [x19, #XS_SC]
+        mov     x22, #0
+2:      ldr     w10, [x21, x22, lsl #2]
+        sub     w10, w10, #1
+        add     x22, x22, #1
+        ldr     s4, [x9, x10, lsl #2]
+        fcmp    s4, s3
+        b.gt    3f
+        ucvtf   s2, x22
+        fdiv    s2, s2, s0
+        fsub    s2, s1, s2
+        str     s2, [x9, x10, lsl #2]
+3:      cmp     x22, x20
+        b.lo    2b
+        mov     x22, #0                         // rank
+4:      bl      xs_unpin
+5:      cmp     x22, x20
+        b.hs    8f
+        ldr     w23, [x21, x22, lsl #2]
+        sub     w23, w23, #1
+        add     x22, x22, #1
+        ldr     x9, [x19, #XS_WHERE]
+        ldr     w9, [x9, x23, lsl #2]
+        cbnz    w9, 5b                          // in memory
+        ADR_L   x9, xs_dev
+        ldr     x9, [x9, #XD_TAB]
+        cbz     x9, 8f
+        add     x9, x9, x23, lsl #XE_SHIFT
+        ldp     w9, w10, [x9]                   // XE_AT of both parts
+        cmp     w9, #0
+        ccmp    w10, #0, #4, ne
+        b.eq    5b                              // on the second disk alone
+        ldp     x9, x10, [x19, #XS_USED]
+        cmp     x9, x10
+        b.lo    6f                              // (a slot that was never used)
+        bl      xs_victim
+        tbnz    x0, #63, 8f
+        ldr     x9, [x19, #XS_SC]
+        ldr     s0, [x9, x0, lsl #2]
+        ldr     s1, [x9, x23, lsl #2]
+        fcmp    s0, s1
+        b.ge    8f                              // all in memory are as good
+6:      bl      srv_waiting
+        cbnz    x0, 8f
+        ADR_L   x9, xs_dev                      // one expert under way at most when
+        ldr     x10, [x9, #XD_HEAD]             // the next is asked for
+        subs    x10, x10, #(2 * XS_HALVES)
+        csel    x10, x10, xzr, hs
+        add     x9, x9, #XD_DONE
+7:      ldaxr   x11, [x9]
+        cmp     x11, x10
+        b.hs    71f
+        WAIT_EV
+        b       7b
+71:     mov     w0, w23
+        bl      xs_load                         // (the same victim)
+        cbnz    x0, 8f
+        add     x24, x24, #1
+        b       4b
+8:      cbz     x24, 9f
+        bl      xs_drain
+        bl      xs_unpin
+        ADR_L   x9, xs_dev
+        ldr     x10, [x9, #XD_BYTES]
+        ldr     x11, [x9, #(XD_SZ + XD_BYTES)]
+        add     x10, x10, x11
+        str     x10, [x19, #XS_TOLD]
+        mov     x0, #2
+        ADR_L   x1, xs_m_i1
+        bl      write_cstr
+        mov     x0, #2
+        mov     x1, x24
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_i2
+        bl      write_cstr
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
         ret
 
 // void xs_awake(void): 4096 bytes of the second disk's file, past the page
@@ -2040,6 +2152,8 @@ xs_m_none: .asciz "[asm-llm] this model's experts are in store files: give them 
 xs_m_types: .asciz "[asm-llm] --xs: experts of these types or sizes cannot be read from a store\n"
 xs_m_missing: .asciz "[asm-llm] --xs: some experts are in none of the store files given\n"
 xs_m_small: .asciz "[asm-llm] --xs-mem is too small for the experts of one pass\n"
+xs_m_i1: .asciz "[asm-llm] experts: "
+xs_m_i2: .asciz " popular ones read again while no request waited\n"
 xs_m_keep: .asciz "[asm-llm] --xs-keep: --xs-mem leaves too few slots for the other experts\n"
 xs_m_nomem: .asciz "[asm-llm] --xs-mem: no memory for the experts\n"
 xs_m_thread: .asciz "[asm-llm] --xs: cannot start the I/O threads\n"
@@ -2077,6 +2191,7 @@ xs_opt_check: .skip 8                               // --xs-check: 0 first read,
 xs_opt_keep: .skip 8                            // --xs-keep: the experts that stay in memory
 xs_opt_rate: .skip 8                            // --load-rate, MB/s (0: no limit)
 xs_opt_awake: .skip 8                               // --xs-awake, ms (0: never)
+xs_opt_idle: .skip 8                             // --xs-idle
 xs_due: .skip 8                                 // xs_pace: ns, when the bytes read were due
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
