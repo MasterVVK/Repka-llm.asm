@@ -22,6 +22,7 @@
 #   FIRST_WRONG       1: a run with a wrong answer is the last one
 #   TALK TALK_HOST    a port and an address: nothing is asked here, the run is chat.py, a page to talk to the model, and
 #   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
+#   NPU GENTLE        1: a run uses the NPU (run_NAME=(--npu ...)); the seconds the engine has to end by itself (guard.sh)
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
@@ -44,7 +45,7 @@ A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0 AWAKE_FROM= FRESH=
-WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800 NPU= GENTLE=60
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -129,7 +130,7 @@ for r in "${RUNS[@]}"; do
   opts=(--xs "$XS0" --xs2 "$XS1" -t $THREADS --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}")
   if [ -n "$TALK" ]; then
     DONE=124                            # timeout's, when the time is over
-    run=(timeout -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
+    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
     run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --ple "$PLE" -c $CTX "${opts[@]}")

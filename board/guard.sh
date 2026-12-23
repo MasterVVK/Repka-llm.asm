@@ -12,12 +12,16 @@
 # all and within 10 s; the kernel gets over them by itself). Without them the first new line of a disk ends the window.
 # SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap; its pages go to the disk
 # itself, not into zswap, which would first try to compress them in memory.
+# NPU: 1 when the steps use the NPU. New lines of its driver end the window too then, and no signal ends the engine in the
+# middle of an NPU job: ask.py or chat.py goes first, the engine finds its input closed and ends after the prompt it is at.
+# It has GENTLE seconds for that.
 # stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
 # 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
 ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
+NPU=${NPU:-} GENTLE=${GENTLE:-60}
 PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH=
 
 say() { local l; l="$(date -u +%T) $*"; echo "$l" >> "$LOG"; echo "$l" 2>/dev/null; }
@@ -58,6 +62,7 @@ klog() { # KNEW = the kernel's lines since the last look, by their time stamps
 }
 kbad() { # those of KNEW that end the window
   grep -E '\b(WARNING|BUG|Oops)\b|[Cc]all [Tt]race|I/O error|EXT4-fs (error|warning)|Internal error|Unable to handle|SError|lockup|blocked for more than|detected stall|[Oo]ut of memory|oom-kill|page allocation failure|Bus Error|AER:' <<< "$KNEW"
+  [ -n "$NPU" ] && grep -iE 'rknpu|iommu|iova' <<< "$KNEW"
   grep -iE 'mmc|nvme' <<< "$KNEW" | grep -vE 'EXT4-fs \([^)]*\): (mounted|unmounting|re-mounted)|I/O error|EXT4-fs (error|warning)|Bus Error|AER:'
 }
 RECOVERY='mmc[0-9]+: running CQE recovery$' RECOVERED= SPARED=0
@@ -214,6 +219,16 @@ swap_off() { # by $OUT/swap, so that keeper can do it too
   rm -f "$OUT/swap"; say "$f is no swap any more"
 }
 
+asker_first() { # CGROUP of a step with the NPU: returns when nothing runs there any more, after GENTLE s at most
+  local p t0=$SECONDS
+  [ -n "$NPU" ] && [ -n "$1" ] && [ -n "$(cat "$1/cgroup.procs" 2>/dev/null)" ] || return 0
+  for p in $(cat "$1/cgroup.procs"); do case $(cat "/proc/$p/comm" 2>/dev/null) in python*) kill -TERM "$p" 2>/dev/null;; esac; done
+  while [ -n "$(cat "$1/cgroup.procs" 2>/dev/null)" ]; do
+    [ $((SECONDS - t0)) -lt "$GENTLE" ] || { say "the engine goes on after $GENTLE s: a signal ends it"; return 0; }
+    sleep 0.2
+  done
+  say "the engine has ended by itself after $((SECONDS - t0)) s"
+}
 kill_step() { # SIGNAL: to the programs of the step's scope, which this script has started, else to PID alone
   local p
   if [ -n "$CG" ] && [ -r "$CG/cgroup.procs" ]; then for p in $(cat "$CG/cgroup.procs" 2>/dev/null); do kill "-$1" "$p" 2>/dev/null; done; fi
@@ -226,6 +241,7 @@ gone() { # N: waits N times 0.2 s for the step to end
 }
 stop_step() {
   [ -n "$PID" ] || return 0
+  asker_first "$CG"
   kill_step TERM
   gone 10 || { kill_step KILL; gone 50; }
   if kill -0 "$PID" 2>/dev/null; then  # in the kernel, waiting for the disk: no signal ends that
@@ -316,7 +332,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
   taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" "${swap[@]}" \
-    -p RuntimeMaxSec=$((limit + 10)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
+    -p RuntimeMaxSec=$((limit + 10 + ${NPU:+$GENTLE} + 0)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
   PID=$!
   local end=$((SECONDS + limit))
   while kill -0 $PID 2>/dev/null; do
@@ -340,6 +356,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
     sleep 0.5
   done
   wait $PID; STEPRC=$?
+  asker_first "$CG"
   PID= CG=; rm -f "$OUT/step.pid"
   sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
   sed 's/^/  | /' "$OUT/$name.txt" 2>/dev/null
@@ -395,6 +412,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
   while kill -0 $$ 2>/dev/null; do sleep 1; done
   local p g i f
   read -r p g < "$OUT/step.pid" 2>/dev/null
+  asker_first "$g"
   if [ -n "$g" ] && [ -r "$g/cgroup.procs" ]; then for i in $(cat "$g/cgroup.procs"); do kill -KILL "$i" 2>/dev/null; done; fi
   [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null

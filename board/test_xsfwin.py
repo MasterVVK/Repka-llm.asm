@@ -126,6 +126,26 @@ def talk(c):                                    # a page and the model behind it
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case
 def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["STOP in plain: the kernel's log: .*CQE recovery"])
+def npu(c, on=1, more=""):                      # the engine writes down how it has ended: a signal to its shell leaves nothing
+    if on: c.what["NPU"] = 1
+    with open(c.pkg + "/asm-llm-xs", "w") as f: f.write(f'#!/bin/bash\n{QEMU} -cpu max {ENGINE} "$@"\nrc=$?{more}\necho "rc $rc" > {c.d}/engine.rc\n')
+def by_itself(c, bad, yes=True):
+    rc = open(c.d + "/engine.rc").read().strip() if os.path.exists(c.d + "/engine.rc") else "by a signal"
+    return bad + ([] if (rc in ("rc 0", "rc 1", "rc 141")) == yes else [f"the engine has ended: {rc}"])
+RKNPU = "[  200.000000] RKNPU: job: 0000000012345678, wait_count: 1, timeout\n"
+@case
+def npu_ok(c): npu(c); c.what["RUNS"] = "(plain)"; c.start(); return by_itself(c, c.finish(0, ["every answer is that of"]))
+@case
+def npu_line(c): npu(c); c.during(lambda: c.a.klines(RKNPU), 3, "plain"); return by_itself(c, c.finish(3, ["STOP in plain: the kernel's log: .*RKNPU", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_memory(c): npu(c); c.during(lambda: c.a.mem(1500), 6, "plain"); return by_itself(c, c.finish(5, ["STOP in plain: MemAvailable 1500 MiB", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_term(c): npu(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 3, "plain"); return by_itself(c, c.finish(143, ["stopped by TERM", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_stuck(c): npu(c, 1, "; sleep 60"); c.what["GENTLE"] = 9; c.during(lambda: c.a.klines(RKNPU), 2, "plain"); return by_itself(c, c.finish(3, ["the engine goes on after 9 s: a signal ends it"]), False)
+@case
+def npu_unused(c):                              # a window without the NPU: its driver's lines are only written down
+    npu(c, 0); c.what["RUNS"] = "(plain)"; c.during(lambda: c.a.klines(RKNPU), 1, "plain"); return by_itself(c, c.finish(0, ["kernel: .*RKNPU", "every answer is that of"]))
 @case
 def emmc_fast(c):                               # the dense file comes back page by page
     def fast(n=[1000]):
