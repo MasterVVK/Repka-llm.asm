@@ -226,6 +226,7 @@ _start:
         FLAG    flg_xsthr, .Lopt_xsthr
         FLAG    flg_xscheck, .Lopt_xscheck
         FLAG    flg_xskeep, .Lopt_xskeep
+        FLAG    flg_xsawake, .Lopt_xsawake
         FLAG    flg_loadrate, .Lopt_xsrate
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
@@ -446,7 +447,7 @@ _start:
         ADR_L   x1, xs_path
         str     x0, [x1, #8]
         b       .Lnext
-        .irp    o, mem, thr, check, keep, rate
+        .irp    o, mem, thr, check, keep, rate, awake
 .Lopt_xs\o: NEXT_ARG x0
         bl      parse_u64
         ADR_L   x1, xs_opt_\o
@@ -2947,6 +2948,7 @@ flg_xscpus: .asciz "--xs-cpus"
 flg_xsthr: .asciz "--xs-threads"
 flg_xscheck: .asciz "--xs-check"
 flg_xskeep: .asciz "--xs-keep"
+flg_xsawake: .asciz "--xs-awake"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
@@ -3086,6 +3088,9 @@ msg_usage:
         .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
         .ascii "  --xs-keep <n>        With --xs: the n most popular experts stay in memory (default 0), for a slow second disk\n"
         .ascii "                       that holds just these\n"
+        .ascii "  --xs-awake <ms>      With --xs2: 4 KiB of the second disk read after so many ms without a row of the n-gram table to\n"
+        .ascii "                       ask for, while a prompt or an answer is made: for a disk whose controller falls asleep\n"
+        .ascii "                       between them (default 0: never)\n"
         .ascii "  --load-rate <MB/s>   For a disk that does not bear more: the files of -m, --mtp, --mtp-pq and --head-pq and the\n"
         .ascii "                       experts that --xs2 gives at the start are read no faster, one request at a time (default 0:\n"
         .ascii "                       no limit)\n"

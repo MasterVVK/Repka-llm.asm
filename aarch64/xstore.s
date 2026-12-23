@@ -132,6 +132,7 @@
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
+        .global xs_opt_awake, xs_awake
         .global xs_parse_cpus, xs_warm, xs_gone
 
 // void xs_open(void): for a model whose experts are in store files: the files
@@ -606,6 +607,19 @@ xs_pread:
         ret
 3:      mov     x0, #-1
         ret
+
+// void xs_awake(void): 4096 bytes of the second disk's file, past the page
+// cache (--xs-awake; the asker's call, q4.s: q4_asker)
+xs_awake:
+        ADR_L   x9, (xs_dev + XD_SZ)
+        ldr     x10, [x9, #XD_TAB]
+        cbz     x10, 1f
+        ldr     w0, [x9, #XD_FD]
+        ADR_L   x1, xs_page
+        mov     x2, #4096
+        mov     x3, #0
+        b       xs_pread
+1:      ret
 
 // void xs_warm(const char *path x0): with --load-rate the whole file into the
 // page cache, front to back, XS_WARM bytes at a time and without reads ahead.
@@ -2046,6 +2060,7 @@ xs_opt_thr: .skip 8                             // --xs-threads, a disk (0: XS_T
 xs_opt_check: .skip 8                               // --xs-check: 0 first read, 1 never, 2 always
 xs_opt_keep: .skip 8                            // --xs-keep: the experts that stay in memory
 xs_opt_rate: .skip 8                            // --load-rate, MB/s (0: no limit)
+xs_opt_awake: .skip 8                               // --xs-awake, ms (0: never)
 xs_due: .skip 8                                 // xs_pace: ns, when the bytes read were due
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
@@ -2055,5 +2070,6 @@ xs_eord: .skip XS_NMAX * 4                       // xs_early: the layer's expert
 xs_psel: .skip XS_NMAX                           // xs_run: 1: those that fn runs now
         .balign 64
 xs_gones: .skip XS_PAGES / 8                    // xs_gone: a bit for each page of the file
-        .balign 64
+        .balign 4096
+xs_page: .skip 4096                             // xs_awake's
 xs_rings: .skip XS_DEVS * (XS_RING << XR_SHIFT)

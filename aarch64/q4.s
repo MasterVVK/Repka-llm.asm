@@ -843,6 +843,7 @@ q4_e_rows:
         .equ    Q4ASK_LOG,   6                  // tokens the ring holds (log2)
         .equ    Q4ASK_PIECE, 131072             // of the embedding at a time
         .equ    Q4ASK_STACK, 4096
+        .equ    Q4ASK_AWAKE, 25                 // --xs-awake: reads after the last rows asked for
 
 // void q4_ple_prefetch(uint32 token w0): decode, before the first layer: the
 // pages of the 16 table rows that this token's PLE (q4_ple, on its layer)
@@ -1028,13 +1029,16 @@ q4_ask_start:
         ret
 
 // The asker: a token of decode's ring, else one of the prompt, else a piece of
-// the embedding, else asleep on q4ask_gen. It never returns.
+// the embedding, else asleep on q4ask_gen. It never returns. With --xs-awake ms
+// it sleeps no longer than that, then reads a page of the second disk (xs_awake,
+// xstore.s): Q4ASK_AWAKE times at most after the last rows that it asked for.
 q4_asker:
         mov     x0, #0                          // off the CPU it was born on
         mov     x1, #8
         ADR_L   x2, q4ask_mask
         SYSCALL SYS_sched_setaffinity
         ADR_L   x19, q4ask_gen
+        mov     x23, #0                         // xs_awake's reads left
 1:      ldar    w20, [x19]                      // before the looks below
 2:      ADR_L   x21, q4ask_took
         ldr     w22, [x21]                      // (written here alone)
@@ -1050,6 +1054,7 @@ q4_asker:
         bl      q4_ask_rows
         add     w22, w22, #1
         stlr    w22, [x21]
+        mov     x23, #Q4ASK_AWAKE
         b       2b
 3:      ADR_L   x9, q4ask_job
         ldar    x10, [x9]
@@ -1065,6 +1070,7 @@ q4_asker:
         mov     w1, w10
         bl      q4_ctx_at
         bl      q4_ask_rows
+        mov     x23, #Q4ASK_AWAKE
         b       2b
 4:      ADR_L   x21, q4ask_emb
         add     x9, x21, #8
@@ -1088,11 +1094,28 @@ q4_asker:
         ldr     w9, [x19]
         cmp     w9, w20
         b.ne    6f
+        ADR_L   x9, xs_opt_awake                // how long at most (timespec)
+        ldr     x9, [x9]
+        mov     x10, #1000
+        udiv    x11, x9, x10                    // s
+        msub    x12, x11, x10, x9
+        mov     x10, #16960                     // 1000000
+        movk    x10, #15, lsl #16
+        mul     x12, x12, x10                   // ns
+        stp     x11, x12, [sp, #-16]!
+        cmp     x9, #0
+        ccmp    x23, #0, #4, ne
+        mov     x9, sp
+        csel    x3, x9, xzr, ne                 // or until it is woken
         mov     x0, x19
         mov     x1, #FUTEX_WAIT_PRIVATE
         mov     w2, w20
-        mov     x3, #0
         SYSCALL SYS_futex
+        add     sp, sp, #16
+        cmn     x0, #110                        // ETIMEDOUT
+        b.ne    6f
+        sub     x23, x23, #1
+        bl      xs_awake
 6:      str     wzr, [x21]
         b       1b
 
