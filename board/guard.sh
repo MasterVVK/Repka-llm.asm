@@ -12,7 +12,8 @@
 # all and within 10 s; the kernel gets over them by itself). Without them the first new line of a disk ends the window.
 # SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap; its pages go to the disk
 # itself, not into zswap, which would first try to compress them in memory.
-# NPU: 1 when the steps use the NPU. New lines of its driver end the window too then, and no signal ends the engine in the
+# NPU: 1 when the steps use the NPU. New lines of its driver end the window too then (but for "switch iommu domain", which
+# the Repka's driver writes whenever a job is in another domain than the last one), and no signal ends the engine in the
 # middle of an NPU job: ask.py or chat.py goes first, the engine finds its input closed and ends after the prompt it is at.
 # It has GENTLE seconds for that.
 # stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
@@ -62,7 +63,7 @@ klog() { # KNEW = the kernel's lines since the last look, by their time stamps
 }
 kbad() { # those of KNEW that end the window
   grep -E '\b(WARNING|BUG|Oops)\b|[Cc]all [Tt]race|I/O error|EXT4-fs (error|warning)|Internal error|Unable to handle|SError|lockup|blocked for more than|detected stall|[Oo]ut of memory|oom-kill|page allocation failure|Bus Error|AER:' <<< "$KNEW"
-  [ -n "$NPU" ] && grep -iE 'rknpu|iommu|iova' <<< "$KNEW"
+  [ -n "$NPU" ] && grep -iE 'rknpu|iommu|iova' <<< "$KNEW" | grep -vE 'RKNPU: switch iommu domain from [0-9]+ to [0-9]+$'
   grep -iE 'mmc|nvme' <<< "$KNEW" | grep -vE 'EXT4-fs \([^)]*\): (mounted|unmounting|re-mounted)|I/O error|EXT4-fs (error|warning)|Bus Error|AER:'
 }
 RECOVERY='mmc[0-9]+: running CQE recovery$' RECOVERED= SPARED=0

@@ -4,9 +4,11 @@
 # Run as root: nohup bash xsfwin.sh > nohup.out 2>&1 &
 #
 # window.conf says what is where and what is run:
-#   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them
-#   PLE               the n-gram table
-#   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has
+#   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them.
+#                     Without XS0 the model is DENSE alone, all of it in memory
+#   PLE               the n-gram table; nothing: the model has none
+#   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has; cpus_NAME: its CPUs
+#                     in place of the four A76 (with --npu all eight: the A55 get the weights ready for it)
 #   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
@@ -127,13 +129,15 @@ for r in "${RUNS[@]}"; do
   ask=ask_$r; ask=${!ask:-$ASK}
   [ "$r" = "$AWAKE_FROM" ] && stay_awake "$AWAKE"
   case " $FRESH " in *" $r "*) forget "$PLE";; esac
-  opts=(--xs "$XS0" --xs2 "$XS1" -t $THREADS --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}")
+  mask=cpus_$r; mask=${!mask:-$A76} opts=(-t $THREADS)
+  [ -n "$XS0" ] && opts+=(--xs "$XS0" --xs2 "$XS1" --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55")
+  opts+=("${more[@]}")
   if [ -n "$TALK" ]; then
     DONE=124                            # timeout's, when the time is over
-    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
+    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
-    run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --ple "$PLE" -c $CTX "${opts[@]}")
+    run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$ENGINE" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
   fi
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
   step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"

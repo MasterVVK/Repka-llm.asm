@@ -95,6 +95,23 @@ def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
 @case
+def in_memory(c):                               # no store of experts: the whole small model in memory, one run on CPUs of its own
+    a, b = (int(x) for x in c.conf["A76"].split("-"))
+    c.what.update(DENSE=MODEL, XS0="", XS1="", SIZES=f'"{os.path.getsize(MODEL)} {MODEL}"', run_one="()", cpus_one=f"{a}-{b - 1}"); c.start()
+    bad = c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+    return bad + (["experts were read from a file"] if "experts: read" in c.text() else [])
+@case
+def logits_kept(c):                             # one run's logits, for the next questions and the next run
+    p6, more = dict(c.ref[0], from0=True, cpu=True), dict(name="more", prompt=c.ref[0]["prompt"] + [1286], answer=[0], strict=False, from0=True)
+    c.ref = [dict(p6, keep="p6.f32"), {"as": "p6.f32", "near": ["p6.f32", 0], **p6}, dict(more, near=["p6.f32", 50])]
+    json.dump([{"as": "p6.f32", **p6}], open(c.pkg + "/ask-one.json", "w")); c.names = NAMES + ["ask-one.json"]; c.what["ask_one"] = "ask-one.json"; c.start()
+    return c.finish(0, ["plain: ask: p6: .*, the logits of p6.f32, KL 0 from p6.f32, the same token first", "plain: ask: more: .*, KL [0-9.e+-]+ from p6.f32", "one: ask: p6: .*, the logits of p6.f32", "every answer is that of"])
+@case
+def logits_other(c):
+    p6, more = dict(c.ref[0], from0=True, keep="p6.f32"), dict(name="more", prompt=c.ref[0]["prompt"] + [1286], answer=[0], strict=False, from0=True)
+    c.ref = [p6, {"as": "p6.f32", **more}, dict(more, near=["p6.f32", 1e-9])]; c.what["RUNS"] = "(plain)"; c.start()
+    return c.finish(1, ["more: .*NOT THE LOGITS OF p6.f32", "more: .*TOO FAR: KL [0-9.e+-]+ from p6.f32", "plain: ask: .* 1 of 3 as they", "not as they have to be: plain"])
+@case
 def fresh(c):                                   # one run as the disk is, one with it awake; the table is new to both; other questions for one
     disk = os.environ.get("PLE_ON_DISK")        # (a tmpfs keeps its pages)
     if disk: c.what["SIZES"] = c.what["SIZES"].replace(PLE, disk); c.what["PLE"] = disk
@@ -134,7 +151,9 @@ def by_itself(c, bad, yes=True):
     return bad + ([] if (rc in ("rc 0", "rc 1", "rc 141")) == yes else [f"the engine has ended: {rc}"])
 RKNPU = "[  200.000000] RKNPU: job: 0000000012345678, wait_count: 1, timeout\n"
 @case
-def npu_ok(c): npu(c); c.what["RUNS"] = "(plain)"; c.start(); return by_itself(c, c.finish(0, ["every answer is that of"]))
+def npu_ok(c):                                  # what its driver says when all is well
+    npu(c); c.what["RUNS"] = "(plain)"; c.during(lambda: c.a.klines("[  200.000000] RKNPU: switch iommu domain from 1 to 0\n"), 1, "plain")
+    return by_itself(c, c.finish(0, ["kernel: .*switch iommu domain", "every answer is that of"]))
 @case
 def npu_line(c): npu(c); c.during(lambda: c.a.klines(RKNPU), 3, "plain"); return by_itself(c, c.finish(3, ["STOP in plain: the kernel's log: .*RKNPU", "the engine has ended by itself after [0-9]+ s"]))
 @case
