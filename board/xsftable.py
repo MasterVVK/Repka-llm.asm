@@ -13,7 +13,7 @@ import argparse, re, statistics
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("dir", nargs="+"); ap.add_argument("--first")
 o = ap.parse_args()
-ASK = re.compile(r"^ask: (.+?): (.*); prompt (\d+) tokens \((\d+) known\) in ([\d.]+) s, answer (\d+) in ([\d.]+) s")
+ASK = re.compile(r"^ask: (.+?): (.*); prompt (\d+) tokens \((\d+) known[^)]*\) in ([\d.]+) s, answer (\d+) in ([\d.]+) s")
 READ = re.compile(r"experts: read (\d+) of (\d+) for the prompt, (\d+) of (\d+) for the answer")
 rows = []
 for d in o.dir:

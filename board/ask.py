@@ -6,8 +6,9 @@ REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "lo
 many as the answer has), "strict": false (a reference from another way of computing: what differs is only told),
 "from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike) and
 "stop": true (when its answer is wrong nothing more is asked) and
-"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer) and
-"wait": s (so many seconds without a question before this one, as when a person reads and writes).
+"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer),
+"wait": s (so many seconds without a question before this one, as when a person reads and writes) and
+"parts": [k, ...] (its first k tokens are read before it is asked, then those up to the next k: as while it is being typed).
 For a prompt on the NPU, whose fp16 gives other logits than the CPU: "cpu": true (this one on the CPU in spite of --npu),
 "keep": F (its logits stay in the file F beside LOGITS, for this run and the next ones), "as": F (its logits have to be
 those of F, bit for bit) and "near": [F, d] (the KL divergence of its next token's distribution from F's is told, more
@@ -24,6 +25,7 @@ if len(sys.argv) < 5: sys.exit(__doc__)
 REF, LOGITS, CPUS, ENGINE = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4:]
 READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
 AS_IDS, FROM0, ON_CPU = 1 << 16, 1 << 14, 1 << 12       # flags of a request: its text is token IDs, u32 each; from position 0
+PART = 1 << 18                                          # the start of a question that is still being typed
 
 
 def say(*a): print(*a, flush=True)
@@ -91,7 +93,13 @@ for r in REF:
     want = want[:r.get("n", len(want))]
     if os.path.exists(LOGITS): os.remove(LOGITS)
     time.sleep(r.get("wait", 0))
-    got, text, at, end = ask(r["prompt"], len(want), (FROM0 if r.get("from0") else 0) | (ON_CPU if r.get("cpu") else 0))
+    how, before = (FROM0 if r.get("from0") else 0) | (ON_CPU if r.get("cpu") else 0), 0.0
+    for k in r.get("parts", []):
+        got, text, at, end = ask(r["prompt"][:k], 1, how | PART)
+        if got is None: break
+        how &= ~FROM0; before += end["prompt_s"]
+        if os.path.exists(LOGITS): os.remove(LOGITS)
+    got, text, at, end = ask(r["prompt"], len(want), how)
     if got is None: say(f"ask: {r['name']}: the engine refuses it, error {text}"); wrong += 1; continue
     # the stop token may be counted in the reference and is not sent by --serve
     same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
@@ -109,7 +117,8 @@ for r in REF:
     wrong += off
     gaps = sorted(b - a for a, b in zip(at, at[1:]))
     s = f"all {len(got)} tokens as they have to be" if full else f"{'OTHER TOKENS' if strict else 'other tokens'} from number {same} of {len(want)}"
-    say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known) in {end['prompt_s']:.2f} s, "
+    say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known"
+        + (f", read before in {len(r['parts'])} parts and {before:.2f} s" if r.get("parts") else "") + f") in {end['prompt_s']:.2f} s, "
         f"answer {end['tokens']} in {end['decode_s']:.2f} s = {(end['tokens'] - 1) / max(end['decode_s'], 1e-9):.2f} a second"
         + (f", the first {r['mark']} at {(r['mark'] - 1) / (at[r['mark'] - 1] - at[0]):.2f} a second" if 1 < r.get("mark", 0) <= len(at) else "")
         + (f", the longest wait for one {gaps[-1] * 1000:.0f} ms" if gaps else ""))
