@@ -7,17 +7,26 @@
 #   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them
 #   PLE               the n-gram table
 #   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has
-#   ASK               the prompts and what has to come out (ask.py)
+#   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
 #   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
-#   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh)
+#   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh);
+#   AWAKE_FROM        only from this run on
+#   FRESH             "RUN ...": before these runs the table's rows leave the page cache: every question is a new one again
 #   MMC CLOCK         the eMMC's controller (mmc0) and the clock in Hz it has to keep (guard.sh)
+#   EMMC_MAX          MB/s at which the eMMC may be read for 4 s (1.5 x LOAD_RATE); 0: no limit, the experts are on it
+#   COPY              a file that goes when the window ends, however it ends: experts that were copied to the eMMC for it
+#   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
+#   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
+#   FIRST_WRONG       1: a run with a wrong answer is the last one
+#   TALK TALK_HOST    a port and an address: nothing is asked here, the run is chat.py, a page to talk to the model, and
+#   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
-# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C,
+# res-DATE-TIME/. No service or frequency is touched, and no setting but those of AWAKE and SWAP. Guards: any sensor at 85 C,
 # MemAvailable below 1.5 GiB, new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time
 # limits, and the eMMC's own: read at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit
 # into MEM and came back page by page.
@@ -34,10 +43,12 @@ cd "$HERE" || exit 2
 A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
-SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES=
+SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0 AWAKE_FROM= FRESH=
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
+EMMC_MAX=${EMMC_MAX:-$((LOAD_RATE * 3 / 2))}
 DISKS="nvme0n1 mmcblk0"
 OUT=$HERE/res-$(date -u +%Y%m%d-%H%M%S)
 mkdir "$OUT" || exit 2
@@ -47,10 +58,13 @@ traps
 
 say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
-as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}" $NETFILES
+if [ -n "$TALK" ]; then ASKING="chat.py chat.html serve.py"; else ASKING="ask.py $ASK"; fi
+for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; done
+as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
 mmc_at_start
+worn_says "at the start"
 [ ${#RUNS[@]} -gt 0 ] || quit 2 "window.conf has no RUNS"
 if [ -n "$NET" ]; then
   command -v ssh > /dev/null && command -v fusermount3 > /dev/null || quit 2 "no ssh or no fusermount3 here"
@@ -68,8 +82,12 @@ done
 say "the files have the sizes of window.conf"
 echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
+DROPPED="is not needed any more"
+[ -n "$COPY" ] && own "$COPY"
 keeper & KEEPER=$!
-[ -n "$AWAKE" ] && stay_awake "$AWAKE"
+[ -n "$AWAKE" ] && SLEEPER=$SYS/$AWAKE/power/runtime_suspended_time      # (each step says how long it slept)
+[ -n "$AWAKE" ] && [ -z "$AWAKE_FROM" ] && stay_awake "$AWAKE"
+[ -n "$SWAP" ] && swap_on "$SWAP"
 
 AT= WAS= FAST=0 PEAK=0
 emmc() { # with every look at the kernel's log: how fast the eMMC is read; what the run has in memory, into memory.txt
@@ -78,30 +96,55 @@ emmc() { # with every look at the kernel's log: how fast the eMMC is read; what 
   if [ -n "$AT" ] && [ $((now - AT)) -gt 500000 ]; then
     v=$(((r - WAS) * 512 / (now - AT)))         # bytes in a microsecond: MB/s
     [ $v -gt $PEAK ] && PEAK=$v
-    if [ $v -gt $((LOAD_RATE * 3 / 2)) ]; then FAST=$((FAST + 1)); else FAST=0; fi
-    [ $FAST -ge 2 ] && { WHY="the eMMC is read at $v MB/s, it should be $LOAD_RATE at most"; CODE=4; FAST=0; }
+    if [ "$EMMC_MAX" -gt 0 ] && [ $v -gt "$EMMC_MAX" ]; then FAST=$((FAST + 1)); else FAST=0; fi
+    [ $FAST -ge 2 ] && { WHY="the eMMC is read at $v MB/s, it should be $EMMC_MAX at most"; CODE=4; FAST=0; }
     AT=$now WAS=$r
   fi
   [ -n "$AT" ] || { AT=$now WAS=$r; }
-  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|workingset_refault_file)$/ { s = s " " $1 " " $2 }
+  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|swapcached|workingset_refault_file|workingset_refault_anon|pswpin|pswpout)$/ { s = s " " $1 " " $2 }
     END { print t, "emmc_mb_s", v s }' "$CG/memory.stat" >> "$OUT/memory.txt" 2>/dev/null
 }
 also() { emmc; [ -n "$WHY" ] || net_look; [ -n "$WHY" ] || source_look; }
+forget() { # FILE: its pages leave the page cache (only its own, and only those that nobody has mapped)
+  say "$1: $(python3 -I -c 'import ctypes as c, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY); n = os.fstat(fd).st_size; pages = -(-n // 4096)
+C = c.CDLL(None, use_errno=True); C.mmap.restype = c.c_void_p
+C.mmap.argtypes = [c.c_void_p, c.c_size_t, c.c_int, c.c_int, c.c_int, c.c_long]
+def there():
+    p, v = C.mmap(None, n, 1, 1, fd, 0), (c.c_ubyte * pages)()
+    if p == c.c_void_p(-1).value or C.mincore(c.c_void_p(p), c.c_size_t(n), v): sys.exit("mincore: " + os.strerror(c.get_errno()))
+    C.munmap(c.c_void_p(p), c.c_size_t(n)); return bytes(v).translate(bytes(i & 1 for i in range(256))).count(1) * 4096 / 1e6
+was = there(); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+print(f"{was:.1f} MB of it were in memory, {there():.1f} MB are now")' "$1" 2>&1 | tail -n 1)"
+}
 ALSO=also
 
-LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG=
+[ -n "$TALK" ] && ANSWERS=$((TALK_FOR + 15))
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
+  ask=ask_$r; ask=${!ask:-$ASK}
+  [ "$r" = "$AWAKE_FROM" ] && stay_awake "$AWAKE"
+  case " $FRESH " in *" $r "*) forget "$PLE";; esac
+  opts=(--xs "$XS0" --xs2 "$XS1" -t $THREADS --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}")
+  if [ -n "$TALK" ]; then
+    DONE=124                            # timeout's, when the time is over
+    run=(timeout -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
+      --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
+  else
+    run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --ple "$PLE" -c $CTX "${opts[@]}")
+  fi
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
-  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - \
-    python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --xs "$XS0" --xs2 "$XS1" --ple "$PLE" -t $THREADS -c $CTX \
-    --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
-  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
+  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
+  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc $DONE" ] || WRONG+=" $r"
+  worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"
   PEAK=0
+  [ -n "$TALK" ] && [ -z "$WRONG" ] && quit 0 "the time to talk is over: $(grep -c '"POST /v1/.* 200 ' "$OUT/$r.txt") answers"
+  [ -n "$WRONG" ] && [ "$FIRST_WRONG" = 1 ] && { say "a wrong answer: nothing more is run"; break; }
 done
 say "-- what came out"
-for r in "${RUNS[@]}"; do grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
+for r in "${RUNS[@]}"; do [ -e "$OUT/$r.txt" ] && grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
 [ -z "$WRONG" ] || quit 1 "not as they have to be:$WRONG"
 say "every answer is that of the board with 32 GB"

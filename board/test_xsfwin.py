@@ -7,7 +7,7 @@ this host with sensors of its own.
       PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py); RECIPE.xsr, .xs0:
       MODEL's recipe and its first store; PLE.sums: netsums.py's of "table=PLE:4096"
 """
-import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, zlib
+import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, urllib.request, zlib
 from fakeboard import Board, Window, run_all
 
 WORK, QEMU, ENGINE, PLE, PREFIX, REF, MODEL, RECIPE, SUMS = (os.path.abspath(p) for p in sys.argv[1:10])
@@ -95,6 +95,34 @@ def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
 @case
+def fresh(c):                                   # one run as the disk is, one with it awake; the table is new to both; other questions for one
+    disk = os.environ.get("PLE_ON_DISK")        # (a tmpfs keeps its pages)
+    if disk: c.what["SIZES"] = c.what["SIZES"].replace(PLE, disk); c.what["PLE"] = disk
+    c.what.update(AWAKE_FROM="one", FRESH='"plain one"', ask_one="ask-one.json"); c.names = NAMES + ["ask-one.json"]
+    json.dump([dict(c.ref[1], name="other")], open(c.pkg + "/ask-one.json", "w")); c.start()
+    bad = c.finish(0, ["plain: ask: again: all 2 tokens as", "plain: rc 0 .*the controller slept [0-9]+ ms", "one: ask: other: all 2 tokens as", "one: ask: .* 1 of 1 as they", "every answer is that of"]
+                   + (["MB of it were in memory, 0.0 MB are now"] if disk else []))
+    t = c.text()
+    if not t.find("== plain") < t.find("does not sleep from here on") < t.find("== one"): bad.append("awake at another time")
+    if t.count("MB of it were in memory") != 2: bad.append("the table was not left behind twice")
+    return bad
+@case
+def talk(c):                                    # a page and the model behind it, for 25 s
+    port = 8300 + os.getpid() % 500
+    for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
+    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.what.update(TALK=port, TALK_FOR=25, RUNS="(plain)"); c.conf.pop("ANSWERS"); got = []
+    def say():
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(60):
+            try: got.append(urllib.request.urlopen(url + "/", timeout=2).read()); break
+            except OSError: time.sleep(0.5)
+        r = urllib.request.Request(url + "/v1/chat/completions", json.dumps(dict(messages=[dict(role="user", content="secret words")], max_tokens=3)).encode(), {"Content-Type": "application/json"})
+        got.append(json.load(urllib.request.urlopen(r, timeout=40))["usage"]["completion_tokens"])
+    c.during(say, 1, "plain")
+    bad = c.finish(0, ["plain: PID", "the time to talk is over: 1 answers"])
+    return bad + ([] if len(got) == 2 and b"<title>" in got[0] and got[1] == 3 else [f"not answered: {got[1:]}"]) + (["its words are in the log"] if "secret" in c.text() else [])
+@case
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case
 def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["STOP in plain: the kernel's log: .*CQE recovery"])
@@ -102,7 +130,7 @@ def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["
 def emmc_fast(c):                               # the dense file comes back page by page
     def fast(n=[1000]):
         for _ in range(16): n[0] += 1000000; c.a.put("sys/class/block/mmcblk0/stat", f"1 0 {n[0]} 0 1 0 0 0 0 0 0\n"); time.sleep(0.5)
-    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 100 at most"])
+    c.what["LOAD_RATE"] = 100; c.during(fast, 1, "plain"); return c.finish(4, ["STOP in plain: the eMMC is read at [0-9]+ MB/s, it should be 150 at most"])
 @case
 def low_memory(c): c.during(lambda: c.a.mem(1500), 3, "plain"); return c.finish(5, ["STOP in plain: MemAvailable 1500 MiB"])
 @case
@@ -121,6 +149,68 @@ def other_size(c): c.what["SIZES"] = f'"5 {c.what["DENSE"]}"'; c.start(); return
 def no_memory(c): c.a.mem(3000); c.start(); return c.finish(5, ["STOP before plain: MemAvailable 3000 MiB, the step may take 2000"])
 @case
 def clock(c): c.what.update(MMC="mmc0", CLOCK=150000000); c.during(lambda: c.a.mmc(200000000, 11), 3, "plain"); return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "STOP in plain: the clock of mmc0 is 200000000 Hz, not 150000000"])
+
+# the same answers from the experts' copy on the disk that has errors now and then; it goes, whatever happens
+def recovery(n, apart=20): return "".join(f"[{200 + i * apart:5d}.000000] mmc0: running CQE recovery\n" for i in range(n))
+def copied(c):
+    there = c.d + "/copy.xs0"
+    shutil.copy(c.what["XS0"], there); c.files = [there]
+    for r in c.ref: r.update(stop=True, mark=2)
+    c.what.update(COPY=there, FIRST_WRONG=1, EMMC_MAX=0, WORN="mmcblk0", WORN_MMC="mmc0", WORN_MAX=16000, SPARE=15, SPARE_FAST=3, RUNS="(optane emmc again)", run_optane="()", run_emmc=f"(--xs {there})", run_again="()")
+    c.what["SIZES"] = c.what["SIZES"][:-1] + f' {os.path.getsize(there)} {there}"'
+GONE = "copy.xs0 is not needed any more: removed"
+@case
+def copy_ok(c):
+    copied(c); c.conf["ANSWERS"] = 60
+    def look():                                 # is it this file that the engine reads in the second run?
+        fds = [os.readlink(f"/proc/{p}/fd/{f}") for p in family(c.p.pid) for f in (os.listdir(f"/proc/{p}/fd") if os.path.exists(f"/proc/{p}/fd") else []) if os.path.lexists(f"/proc/{p}/fd/{f}")]
+        c.seen = any(f.startswith(c.what["COPY"]) for f in fds)
+        c.a.klines(recovery(15)); c.a.mmc(200000000, 26); c.a.stat("mmcblk0", 900, 1000 + 20000000)
+    c.during(look, 2, "emmc")
+    return c.finish(0, ["optane: 0 MB read from mmcblk0", "15 of the 15 that this window may live with", "emmc: 10240 MB read from mmcblk0 in this window, 15 errors", "again: ask: .* 2 of 2 as they", "optane: ask: p6: .*, the first 2 at [0-9.]+ a second, the longest", "every answer is that of", GONE]) + ([] if c.seen else ["the engine has not opened the copy"])
+@case
+def copy_wrong(c): copied(c); c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["optane: ask: a wrong answer: nothing more is asked", "a wrong answer: nothing more is run", "not as they have to be: optane\n", GONE]) + (["another run"] if "== emmc" in c.text() else [])
+@case
+def copy_16(c): copied(c); c.during(lambda: c.a.klines(recovery(16)), 2, "optane"); return c.finish(3, ["STOP in optane: the disk has had 16 errors in this window, it may live with 15", GONE])
+@case
+def copy_4_at_once(c): copied(c); c.during(lambda: c.a.klines(recovery(4, 3)), 2, "optane"); return c.finish(3, ["STOP in optane: the disk has had more than 3 errors within 10 s", GONE])
+@case
+def copy_too_much(c): copied(c); c.during(lambda: c.a.stat("mmcblk0", 900, 1000 + 31300000), 2, "optane"); return c.finish(3, ["STOP in optane: 16025 MB read from mmcblk0, 16000 at most in this window", GONE])
+@case
+def copy_io_error(c): copied(c); c.during(lambda: c.a.klines(recovery(1) + "[  210.000000] I/O error, dev mmcblk0, sector 100 op 0x0:(READ)\n"), 2, "optane"); return c.finish(3, ["STOP in optane: the kernel's log: .*I/O error", GONE])
+@case
+def copy_clock(c):                              # the kernel has started the disk anew, at its own clock
+    copied(c); c.what.update(MMC="mmc0", CLOCK=150000000)
+    c.during(lambda: (c.a.klines(recovery(1)), c.a.mmc(150000000, 12), c.until("1 of the 15 that"), c.a.mmc(200000000, 12)), 2, "optane")
+    return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "1 of the 15 that this window may live with", "STOP in optane: the clock of mmc0 is 200000000 Hz, not 150000000", GONE])
+@case
+def copy_killed(c): copied(c); c.during(c.kill, 2, "optane"); return c.finish(-9, ["the script was killed; .*copy.xs0 is not needed any more: removed"])
+
+# all experts in memory, and swap for those that have no room there
+def swap(c):
+    c.sw, c.swaps = c.d + "/xs0.old", c.a.d + "/proc/swaps"
+    open(c.sw, "wb").write(b"x" * 8192)
+    c.a.put("proc/swaps", "Filename Type Size Used Priority\n/swapfile file 1048572 11520 -2\n")
+    c.a.exe("mkswap", 'printf SWAPSPACE2 > "$1"; echo made')
+    c.a.exe("swapon", f'[ "$1 $2" = "-p 100" ] && echo "$3 file 8 4 100" >> {c.swaps}')
+    c.a.exe("swapoff", f'grep -v "^$1 " {c.swaps} > {c.swaps}.new; mv {c.swaps}.new {c.swaps}')
+    # (the systemd of this host may be older than MemoryZSwapMax: it only has to be asked for)
+    os.rename(c.a.d + "/bin/systemd-run", c.a.d + "/bin/systemd-run.user")
+    c.a.exe("systemd-run", f'a=(); while [ $# -gt 0 ]; do if [ "$1 $2" = "-p MemoryZSwapMax=0" ]; then echo asked > {c.d}/zswap; shift 2; '
+        f'else a+=("$1"); shift; fi; done; exec {c.a.d}/bin/systemd-run.user "${{a[@]}}"')
+    c.what.update(SWAP=c.sw, SWAP_MIB=300, XSMEM=600, KEEP=11)
+OFF = ["xs0.old is swap from here on: 8 kB, priority 100", "xs0.old: 4 kB of it are in use", "xs0.old is no swap any more"]
+def off(c): return [] if open(c.swaps).read().count("\n") == 2 and "xs0.old" not in open(c.swaps).read() else ["the swap is still on: " + open(c.swaps).read()]
+@case
+def swap_ok(c): swap(c); c.start(); return c.finish(0, OFF + ["plain: PID [0-9]+, memory.max 2097152000, memory.swap.max 314572800, memory.zswap.max (0|n/a)", "every answer is that of"]) + off(c) + ([] if os.path.exists(c.d + "/zswap") else ["zswap is not kept out"])
+@case
+def swap_term(c): swap(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 2, "plain"); return c.finish(143, OFF + ["stopped by TERM"]) + off(c)
+@case
+def swap_killed(c): swap(c); c.during(c.kill, 2, "plain"); time.sleep(1); return c.finish(-9, OFF) + off(c)
+@case
+def swap_refused(c): swap(c); c.a.exe("swapon", "echo 'swapon failed: Invalid argument' >&2; exit 1"); c.start(); return c.finish(1, ["swapon .*xs0.old: swapon failed: Invalid argument", "xs0.old is no swap any more"]) + off(c)
+@case
+def swap_stays(c): swap(c); c.a.exe("swapoff", "echo no >&2; exit 1"); c.start(); return c.finish(1, ["every answer is that of", "xs0.old IS STILL SWAP: swapoff "])
 
 NET = ["root@model: SoC 50 C", "the files of root@model are there: .*m.dense [0-9]+, m.xs1 [0-9]+, m.table 11520258240", "the agent is not needed any more", "seen is gone, and the connection with it"]
 @case

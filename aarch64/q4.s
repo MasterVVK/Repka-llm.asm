@@ -846,9 +846,24 @@ q4_ple_prefetch:
 // eos): --mtp-spec asks for the rows of a pass's tokens as each is known,
 // while the MTP block makes the drafts after it (the PLE layer is the second:
 // asked for at the pass's start, reads from the eMMC are waited for there).
+// With them the page of the token's row of the embedding.
 q4_ple_ask:
         stp     x29, x30, [sp, #-176]!
         stp     x19, x20, [sp, #16]
+        str     w0, [sp, #160]
+        stp     w1, w2, [sp, #164]
+        ADR_L   x9, g_emb_rs
+        ldr     x9, [x9]
+        ADR_L   x19, g_ctx
+        ldr     x10, [x19, #CTX_EMB_PTR]
+        umaddl  x0, w0, w9, x10
+        add     x1, x0, x9
+        and     x0, x0, #~4095
+        sub     x1, x1, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        ldr     w0, [sp, #160]
+        ldp     w1, w2, [sp, #164]
         ADR_L   x19, g_ctx
         ldr     x9, [x19, #CTX_Q4F]
         tbz     x9, #1, 9f                      // Q4F_PLE
@@ -1312,8 +1327,13 @@ rb_index:
         ret
 
 // void q4_pageout(void *p x0, uint64 bytes x1): MADV_PAGEOUT on the whole
-// pages inside. Leaf (tail call).
+// pages inside; xs_small does not keep them.
 q4_pageout:
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      xs_gone
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
         add     x1, x0, x1
         add     x0, x0, #4095
         and     x0, x0, #~4095
@@ -1607,7 +1627,9 @@ q4_repack_final:
         .equ    PP_GN, 144                      // its tokens whose keys and values are
         .equ    PP_GROW, 152                    // the GPU's (q4_pg_item), their rows
         .global q4_pf_streams, q4_pf_mix, q4_pf_hadd, q4_pf_hy, q4_pf_ple, q4_pf_final
-        .global q4_pf_mix_set, q4_mean4, q4_hn_item, q4_lo_item, q4_mean_item
+        .global q4_pf_mix_set, q4_hn_item, q4_lo_item, q4_mean_item
+        .global q4_hn4, q4_meang, q4_pf_hy_pass
+        .equ    PP_NPU, 176                     // q4_pf_ple: 1: the pass on the NPU
         .equ    PP_AX, 160                      // the adds to the streams the next
         .equ    PP_AW, 168                      // mixer's norms make first (q4_pf_hadd_lz):
                                                 // the rows of x (0: none), the weights'
@@ -1724,7 +1746,7 @@ q4_pf_mix:
 // a pass whose matmuls run on the NPU (q35_mixn): the normalized streams of
 // the B tokens into their rows of buf_bhn (q4_hn_item), no q8b slots; r in
 // rows of buf_bhr rs bytes apart (q4_lo_item); the means (q4_mean_item,
-// q4_mean4). Leaf.
+// q4_meang). Leaf.
 q4_pf_mix_set:
         ADR_L   x9, g_ctx
         ldr     x10, [x9, #CTX_MMAP_BASE]
@@ -2021,178 +2043,492 @@ q4_means_item:
         ldp     x29, x30, [sp], #48
         ret
 
-// void q4_mean4(const uint16 *up x0, uint64 ups x1, uint16 *in x2, uint64
-// ins x3, uint64 t0 x4): q4_mean_item for tokens t0 .. t0 + 3 of a pass on
-// the NPU (PP_NOQ) straight from the NPU's outputs of up, not from rows of
-// buf_bhg: the gates' logits in fp16 planes of 8 channels ups bytes apart
-// (channel s dim + v for value v of stream s), the four tokens' 16 bytes
-// in one 64-byte line from up (npu_gather4's layout, npu_lines4). Per 8
-// values, for each token and each stream in turn sigmoid(logit) times the
-// normalized value (buf_bhn), the first a product and the next three by FMA,
-// then times 1/4: q4_mean's operations in its order on the same values (fp16
-// to f32 is exact), so the same bits. The means go into the tokens' rows of
-// buf_bxb and in fp16 (fcvtn, as npu_scatter4 rounds them) into one line of
-// each plane of the next matmul's input, from in, ins bytes apart; with
-// PP_ZBX the tokens' rows of buf_bx = 0, and when the GPU computes the
-// router's logits from those means (the MLP mixer's, gpux.s: gx_ract) the
-// four rows of buf_bxb out of the core's caches (DC CVAC), as q4_mean_item
-// does for the last group's. Leaf, clobbers x0-x17, v0-v31.
-        .macro  QM4L raw, a, b, c, d            // v7 = sigmoid of 4 fp16 lanes of raw: q4_sigt
-        umov    w25, \raw\().h[\a]               // (x9), whose entries are QM4's steps before
-        add     x26, x9, w25, uxtw #2           // it (fcvtl, SIGMOID) on every pattern
-        ld1     {v7.s}[0], [x26]
-        umov    w25, \raw\().h[\b]
-        add     x26, x9, w25, uxtw #2
-        ld1     {v7.s}[1], [x26]
-        umov    w25, \raw\().h[\c]
-        add     x26, x9, w25, uxtw #2
-        ld1     {v7.s}[2], [x26]
-        umov    w25, \raw\().h[\d]
-        add     x26, x9, w25, uxtw #2
-        ld1     {v7.s}[3], [x26]
-        .endm
-        .macro  QM4 acc, raw, hi, hn, off, first // 4 values of a token, a stream
-        .if \hi
-        QM4L    \raw, 4, 5, 6, 7
-        .else
-        QM4L    \raw, 0, 1, 2, 3
-        .endif
-        ldr     q17, [\hn, #\off]
-        .if \first
-        fmul    \acc\().4s, v7.4s, v17.4s
-        .else
-        fmla    \acc\().4s, v7.4s, v17.4s
-        .endif
-        .endm
-        .macro  QM4S p, s, up                   // tokens 2p, 2p + 1: stream s
-        ldp     q18, q19, [\up, #(32 * \p)]
-        .if \s == 0
-        QM4     v9, v18, 0, x10, 0, 1
-        QM4     v10, v18, 1, x10, 16, 1
-        QM4     v11, v19, 0, x11, 0, 1
-        QM4     v12, v19, 1, x11, 16, 1
-        .else
-        .if \s == 1
-        add     x12, x10, x15
-        add     x13, x11, x15
-        .elseif \s == 2
-        add     x12, x10, x16
-        add     x13, x11, x16
-        .else
-        add     x12, x10, x17
-        add     x13, x11, x17
-        .endif
-        QM4     v9, v18, 0, x12, 0, 0
-        QM4     v10, v18, 1, x12, 16, 0
-        QM4     v11, v19, 0, x13, 0, 0
-        QM4     v12, v19, 1, x13, 16, 0
-        .endif
-        .endm
-        .macro  QM4P p, l0, l1                  // tokens 2p, 2p + 1: the means
-        .if \p == 0
-        mov     x10, x20                        // the streams of token 0, of 1
-        add     x11, x20, x14
-        .else
-        add     x10, x11, x14                   // of 2, of 3
-        add     x11, x10, x14
-        .endif
-        QM4S    \p, 0, x0
-        QM4S    \p, 1, x5
-        QM4S    \p, 2, x6
-        QM4S    \p, 3, x7
-        fmul    v9.4s, v9.4s, v8.4s
-        fmul    v10.4s, v10.4s, v8.4s
-        fmul    v11.4s, v11.4s, v8.4s
-        fmul    v12.4s, v12.4s, v8.4s
-        .if \p == 0
-        stp     q9, q10, [x21]                  // rows of buf_bxb: token 0, 1
-        add     x12, x21, x15
-        stp     q11, q12, [x12]
-        .else
-        add     x12, x21, x16                   // 2, 3
-        stp     q9, q10, [x12]
-        add     x12, x21, x17
-        stp     q11, q12, [x12]
-        .endif
-        fcvtn   \l0\().4h, v9.4s
-        fcvtn2  \l0\().8h, v10.4s
-        fcvtn   \l1\().4h, v11.4s
-        fcvtn2  \l1\().8h, v12.4s
-        .endm
-q4_mean4:
+// void q4_hn4(uint64 t0 x0, const float *x x1, const float *w x2): the first
+// step of a mixer on the NPU for tokens t0 .. t0 + 3 of the pass (t0 a
+// multiple of 4), the operations of q4_hadd_item, q4_hn_item and npu_scatter4
+// on the same values in their order, so the same bits, but the streams are
+// read from memory once and no row of normalized values is written: per
+// stream, for each token, stream += its weight w[i][s] times the token's row
+// of x (dim values, the four rows one after the other; x 0: no adds) and the
+// sum of squares; 1 / rms into q4_inv, from which q4_meang makes the
+// normalized values again; then the four tokens' normalized values in fp16
+// into one 64-byte line of each plane of the next matmul's input (npk).
+// Leaf, clobbers x3-x16, v0-v31.
+q4_hn4:
         stp     x19, x20, [sp, #-64]!
         stp     x21, x22, [sp, #16]
         stp     x23, x24, [sp, #32]
         stp     x25, x26, [sp, #48]
+        ADR_L   x9, npk
+        ldp     x10, x11, [x9, #16]             // K, Mt
+        ldr     x23, [x9, #32]                  // the input buffer
+        udiv    x12, x0, x11                    // tile
+        msub    x13, x12, x11, x0               // row in the tile
+        mul     x10, x10, x11
+        mul     x10, x10, x12
+        add     x23, x23, x10, lsl #1
+        add     x23, x23, x13, lsl #4           // the tokens' line in plane 0
+        lsl     x24, x11, #4                    // from plane to plane
         ADR_L   x9, g_ctx
         ldr     x19, [x9, #CTX_DIM]
-        lsl     x15, x19, #2                    // 4 dim bytes: a token's next
-        lsl     x16, x19, #3                    // stream, the next token's row of
-        add     x17, x15, x16                   // buf_bxb; 8 dim, 12 dim
-        lsl     x14, x19, #4                    // the next token's streams
-        mul     x10, x4, x19
-        ldr     x20, [x9, #CTX_BUF_BHN]
-        add     x20, x20, x10, lsl #4           // t0's normalized streams at v
-        ldr     x21, [x9, #CTX_BUF_BXB]
-        add     x21, x21, x10, lsl #2           // its row of buf_bxb at v
-        ldr     x22, [x9, #CTX_BUF_BX]
-        add     x22, x22, x10, lsl #2
-        lsr     x23, x19, #3                    // planes of a stream
-        mul     x24, x23, x1                    // their bytes
-        add     x5, x0, x24                     // up's line of stream 1 at v
-        add     x6, x5, x24                     // of 2
-        add     x7, x6, x24                     // of 3
-        lsl     x8, x1, #2                      // 4 planes on (prefetched)
-        mov     x4, x23
-        ADR_L   x9, q4_sigt                     // the gates' sigmoids (q4_sigt_fill)
-        fmov    v8.4s, #0.25
-1:      prfm    pldl1keep, [x0, x8]
-        prfm    pldl1keep, [x5, x8]
-        prfm    pldl1keep, [x6, x8]
-        prfm    pldl1keep, [x7, x8]
-        QM4P    0, v13, v14
-        QM4P    1, v15, v0
-        stp     q13, q14, [x2]                  // the line of the next input:
-        stp     q15, q0, [x2, #32]              // tokens 0-3
-        add     x0, x0, x1
-        add     x5, x5, x1
-        add     x6, x6, x1
-        add     x7, x7, x1
-        add     x2, x2, x3
-        add     x20, x20, #32
-        add     x21, x21, #32
-        subs    x4, x4, #1
-        b.ne    1b
+        ldr     s31, [x9, #CTX_RMS_EPS]
         ADR_L   x9, q4pp
-        ldr     x9, [x9, #PP_ZBX]
-        cbz     x9, 3f
-        movi    v0.4s, #0                       // the four rows of buf_bx = 0
-        lsl     x10, x19, #2
-2:      stp     q0, q0, [x22], #32
-        subs    x10, x10, #8
-        b.ne    2b
-        ADR_L   x9, gx_ract                     // the GPU's router reads the
-        ldr     x9, [x9]                        // four rows of buf_bxb (x21 is
-        cbz     x9, 3f                          // past the first one now)
-        sub     x10, x21, x15
-        add     x11, x10, x19, lsl #4
-        mrs     x12, ctr_el0                    // DC CVAC, as gpu_cache_clean
-        ubfx    x12, x12, #16, #4
-        mov     x13, #4
-        lsl     x13, x13, x12                   // a line's bytes
-4:      dc      cvac, x10
-        add     x10, x10, x13
-        cmp     x10, x11
-        b.lo    4b
-        dsb     sy
-3:      ldp     x25, x26, [sp, #48]
+        ldr     x20, [x9, #PP_HROW]
+        mul     x10, x0, x19
+        add     x20, x20, x10, lsl #4           // t0's streams
+        ldr     x21, [x9, #PP_NORM]             // the norm's weights
+        ADR_L   x22, q4_inv
+        add     x22, x22, x0, lsl #4            // 1 / rms [4][HC]
+        lsl     x15, x19, #2                    // a stream's bytes
+        lsl     x14, x19, #4                    // a token's
+        ucvtf   s30, x19
+        fmov    s29, #1.0
+        mov     x25, #0                         // stream s
+1:      mov     x26, #0                         // token i
+        mov     x5, x20                         // its stream s
+        mov     x6, x1                          // its row of x
+2:      movi    v16.4s, #0
+        movi    v17.4s, #0
+        movi    v18.4s, #0
+        movi    v19.4s, #0
+        mov     x7, x5
+        mov     x8, x19
+        cbz     x1, 4f
+        add     x10, x2, x26, lsl #4
+        ldr     s28, [x10, x25, lsl #2]         // w[i][s]
+        mov     x11, x6
+3:      ldp     q0, q1, [x7]
+        ldp     q2, q3, [x7, #32]
+        prfm    pstl1keep, [x7, #768]
+        prfm    pldl1keep, [x11, #768]
+        ldp     q4, q5, [x11], #32
+        ldp     q6, q7, [x11], #32
+        fmla    v0.4s, v4.4s, v28.s[0]
+        fmla    v1.4s, v5.4s, v28.s[0]
+        fmla    v2.4s, v6.4s, v28.s[0]
+        fmla    v3.4s, v7.4s, v28.s[0]
+        stp     q0, q1, [x7], #32
+        stp     q2, q3, [x7], #32
+        fmla    v16.4s, v0.4s, v0.4s
+        fmla    v17.4s, v1.4s, v1.4s
+        fmla    v18.4s, v2.4s, v2.4s
+        fmla    v19.4s, v3.4s, v3.4s
+        subs    x8, x8, #16
+        b.ne    3b
+        add     x6, x6, x15
+        b       5f
+4:      ldp     q0, q1, [x7], #32
+        ldp     q2, q3, [x7], #32
+        prfm    pldl1keep, [x7, #704]
+        fmla    v16.4s, v0.4s, v0.4s
+        fmla    v17.4s, v1.4s, v1.4s
+        fmla    v18.4s, v2.4s, v2.4s
+        fmla    v19.4s, v3.4s, v3.4s
+        subs    x8, x8, #16
+        b.ne    4b
+5:      fadd    v16.4s, v16.4s, v17.4s          // rmsnorm's 1 / rms
+        fadd    v18.4s, v18.4s, v19.4s
+        fadd    v16.4s, v16.4s, v18.4s
+        faddp   v16.4s, v16.4s, v16.4s
+        faddp   s16, v16.2s
+        fdiv    s16, s16, s30
+        fadd    s16, s16, s31
+        fsqrt   s16, s16
+        fdiv    s16, s29, s16
+        add     x10, x22, x26, lsl #4
+        str     s16, [x10, x25, lsl #2]
+        add     x5, x5, x14
+        add     x26, x26, #1
+        cmp     x26, #4
+        b.lo    2b
+        add     x10, x22, x25, lsl #2           // the four tokens' stream s
+        ldr     s20, [x10]
+        ldr     s21, [x10, #16]
+        ldr     s22, [x10, #32]
+        ldr     s23, [x10, #48]
+        mov     x5, x20
+        add     x6, x5, x14
+        add     x7, x6, x14
+        add     x8, x7, x14
+        lsr     x10, x19, #3                    // its planes
+6:      ldp     q16, q17, [x21], #32
+        ldp     q0, q1, [x5], #32
+        ldp     q2, q3, [x6], #32
+        ldp     q4, q5, [x7], #32
+        ldp     q6, q7, [x8], #32
+        fmul    v0.4s, v0.4s, v20.s[0]
+        fmul    v1.4s, v1.4s, v20.s[0]
+        fmul    v2.4s, v2.4s, v21.s[0]
+        fmul    v3.4s, v3.4s, v21.s[0]
+        fmul    v4.4s, v4.4s, v22.s[0]
+        fmul    v5.4s, v5.4s, v22.s[0]
+        fmul    v6.4s, v6.4s, v23.s[0]
+        fmul    v7.4s, v7.4s, v23.s[0]
+        fmul    v0.4s, v0.4s, v16.4s
+        fmul    v1.4s, v1.4s, v17.4s
+        fmul    v2.4s, v2.4s, v16.4s
+        fmul    v3.4s, v3.4s, v17.4s
+        fmul    v4.4s, v4.4s, v16.4s
+        fmul    v5.4s, v5.4s, v17.4s
+        fmul    v6.4s, v6.4s, v16.4s
+        fmul    v7.4s, v7.4s, v17.4s
+        fcvtn   v24.4h, v0.4s
+        fcvtn   v25.4h, v2.4s
+        fcvtn   v26.4h, v4.4s
+        fcvtn   v27.4h, v6.4s
+        fcvtn2  v24.8h, v1.4s
+        fcvtn2  v25.8h, v3.4s
+        fcvtn2  v26.8h, v5.4s
+        fcvtn2  v27.8h, v7.4s
+        st1     {v24.8h, v25.8h, v26.8h, v27.8h}, [x23], x24
+        subs    x10, x10, #1
+        b.ne    6b
+        add     x20, x20, x15
+        add     x25, x25, #1
+        cmp     x25, #HC
+        b.lo    1b
+        ldp     x25, x26, [sp, #48]
         ldp     x23, x24, [sp, #32]
         ldp     x21, x22, [sp, #16]
         ldp     x19, x20, [sp], #64
         ret
 
+// void q4_meang(const uint16 *up x0, uint64 ups x1, uint16 *in x2, uint64
+// ins x3, uint64 t0 x4, uint64 g x5): q4_mean_item for tokens t0 .. t0 + 4 g
+// - 1 (g = 1 .. 4) of a pass on the NPU (PP_NOQ) whose first step was q4_hn4,
+// straight from the NPU's outputs of up: the gates' logits in fp16 planes of
+// 8 channels ups bytes apart (channel s dim + v for value v of stream s), the
+// 16 bytes of each four tokens in one 64-byte line, those lines one after the
+// other from up (npu_gather4's layout, npu_lines4). Per 8 values, for each
+// token and each stream in turn sigmoid(logit) times the normalized value, the
+// first a product and the next three by FMA, then times 1/4: q4_mean's
+// operations in its order on the same values (fp16 to f32 is exact; the
+// normalized values from the streams, times 1 / rms (q4_inv) and the norm's
+// weight as rmsnorm makes them), so the same bits. The means go into the
+// tokens' rows of buf_bxb and in fp16 (fcvtn, as npu_scatter4 rounds them)
+// into those lines of each plane of the next matmul's input, from in, ins
+// bytes apart; with PP_ZBX the tokens' rows of buf_bx = 0, and when the GPU
+// computes the router's logits from those means (the MLP mixer's, gpux.s:
+// gx_ract) the rows of buf_bxb out of the core's caches (DC CVAC), as
+// q4_mean_item does for the last group's.
+// The step waits for the memory's latency: the planes of up lie ups bytes
+// apart, 4 KiB in a pass of 256 tokens, and a line there holds the values of
+// four tokens. So the values go in blocks of QM_B: for a block and stream the
+// tokens' gates are gathered first, onto the stack, the lines of a plane one
+// after the other, and then each token's row of the stream is read by itself,
+// its products added to the token's sums on the stack. 16 tokens at a time
+// take 24% less time than 4 (results/qwen4.txt).
+// Clobbers x0-x17, v0-v31.
+        .equ    QM_B,   256                     // values of a block (dim is a
+        .equ    QM_GT,  (16 * QM_B * 2)         // multiple); 16 tokens' gates in
+                                                // fp16
+        .equ    QM_UP,  96                      // the frame: up's line of the block,
+        .equ    QM_IN,  104                     // the next input's,
+        .equ    QM_LEFT, 112                    // the values left,
+        .equ    QM_BXB, 120                     // t0's row of buf_bxb at the block
+        .equ    QM_BX,  128                     // and its row of buf_bx,
+        .equ    QM_G,   136                     // g
+        .equ    QM_SZ,  144
+        .macro  QM4L x, d, t1, t2, t3           // d = the sigmoids (q4_sigt, x9)
+        ubfx    x11, \x, #0, #16                // of the four fp16 patterns in x
+        ubfx    x12, \x, #16, #16
+        ubfx    x13, \x, #32, #16
+        lsr     \x, \x, #48
+        ldr     s\d, [x9, x11, lsl #2]
+        ldr     s\t1, [x9, x12, lsl #2]
+        ldr     s\t2, [x9, x13, lsl #2]
+        ldr     s\t3, [x9, \x, lsl #2]
+        zip1    v\d\().4s, v\d\().4s, v\t1\().4s
+        zip1    v\t2\().4s, v\t2\().4s, v\t3\().4s
+        zip1    v\d\().2d, v\d\().2d, v\t2\().2d
+        .endm
+        .macro  QM4R first                      // a token's values of a stream, 16
+1:      ldp     x17, x5, [x14], #16             // at a time: their gates,
+        ldp     x30, x0, [x14], #16
+        ldp     q0, q1, [x10]                   // themselves
+        ldp     q2, q3, [x10, #32]
+        add     x10, x10, #64
+        ldp     q20, q21, [x8], #32             // and the norm's weights
+        ldp     q22, q23, [x8], #32
+        QM4L    x17, 4, 16, 17, 18
+        QM4L    x5, 5, 16, 17, 18
+        QM4L    x30, 6, 16, 17, 18
+        QM4L    x0, 7, 16, 17, 18
+        fmul    v0.4s, v0.4s, v26.s[0]
+        fmul    v1.4s, v1.4s, v26.s[0]
+        fmul    v2.4s, v2.4s, v26.s[0]
+        fmul    v3.4s, v3.4s, v26.s[0]
+        fmul    v0.4s, v0.4s, v20.4s
+        fmul    v1.4s, v1.4s, v21.4s
+        fmul    v2.4s, v2.4s, v22.4s
+        fmul    v3.4s, v3.4s, v23.4s
+        .if     \first
+        fmul    v8.4s, v4.4s, v0.4s
+        fmul    v9.4s, v5.4s, v1.4s
+        fmul    v10.4s, v6.4s, v2.4s
+        fmul    v11.4s, v7.4s, v3.4s
+        .else
+        ldp     q8, q9, [x15]
+        ldp     q10, q11, [x15, #32]
+        fmla    v8.4s, v4.4s, v0.4s
+        fmla    v9.4s, v5.4s, v1.4s
+        fmla    v10.4s, v6.4s, v2.4s
+        fmla    v11.4s, v7.4s, v3.4s
+        .endif
+        stp     q8, q9, [x15], #32
+        stp     q10, q11, [x15], #32
+        subs    x4, x4, #1
+        b.ne    1b
+        .endm
+        .macro  QM4O a, b                       // 16 of a token's means: a line of
+        ldp     q0, q1, [x10]                   // its row of buf_bxb, and in fp16
+        ldp     q2, q3, [x10, #32]              // to a and b
+        add     x10, x10, #(QM_B * 4)
+        fmul    v0.4s, v0.4s, v26.4s
+        fmul    v1.4s, v1.4s, v26.4s
+        fmul    v2.4s, v2.4s, v26.4s
+        fmul    v3.4s, v3.4s, v26.4s
+        stp     q0, q1, [x6]
+        stp     q2, q3, [x6, #32]
+        add     x6, x6, x7
+        fcvtn   \a\().4h, v0.4s
+        fcvtn2  \a\().8h, v1.4s
+        fcvtn   \b\().4h, v2.4s
+        fcvtn2  \b\().8h, v3.4s
+        .endm
+q4_meang:
+        stp     x29, x30, [sp, #-QM_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x27, x28, [sp, #80]
+        mov     x29, sp
+        stp     x0, x2, [x29, #QM_UP]
+        mov     x21, x3                         // ins
+        mov     x22, x1                         // ups
+        ADR_L   x9, g_ctx
+        ldr     x19, [x9, #CTX_DIM]
+        lsr     x10, x19, #3
+        mul     x24, x10, x1                    // from a stream's lines of up to
+        mul     x10, x4, x19                    // the next one's
+        ldr     x11, [x9, #CTX_BUF_BXB]
+        ldr     x12, [x9, #CTX_BUF_BX]
+        add     x11, x11, x10, lsl #2
+        add     x12, x12, x10, lsl #2
+        str     x19, [x29, #QM_LEFT]
+        stp     x11, x12, [x29, #QM_BXB]
+        str     x5, [x29, #QM_G]
+        ADR_L   x9, q4pp
+        ldr     x20, [x9, #PP_HROW]
+        add     x20, x20, x10, lsl #4           // t0's streams at the block
+        ldr     x23, [x9, #PP_NORM]             // the norm's weights at it
+        ADR_L   x9, q4_inv
+        add     x28, x9, x4, lsl #4             // 1 / rms [4 g][HC]
+        sub     x10, sp, #(3 * QM_GT)           // the gates [16][QM_B] in fp16,
+        and     sp, x10, #~63                   // the sums [16][QM_B]
+        ADR_L   x9, q4_sigt
+.Lqm_block:
+        ldr     x25, [x29, #QM_LEFT]            // the block's values
+        mov     x10, #QM_B
+        cmp     x25, x10
+        csel    x25, x25, x10, lo
+        mov     x27, #0                         // stream s
+.Lqm_stream:
+        ldr     x10, [x29, #QM_UP]
+        madd    x5, x27, x24, x10               // its lines of up, one plane after
+        mov     x6, sp                          // the other: 8 values of each
+        lsr     x7, x25, #3                     // token
+        ldr     x16, [x29, #QM_G]
+1:      mov     x10, x5
+        mov     x11, x6
+        mov     x12, x16
+2:      ldp     q0, q1, [x10]
+        ldp     q2, q3, [x10, #32]
+        add     x10, x10, #64
+        str     q0, [x11]
+        str     q1, [x11, #(QM_B * 2)]
+        str     q2, [x11, #(QM_B * 4)]
+        str     q3, [x11, #(QM_B * 6)]
+        add     x11, x11, #(QM_B * 8)
+        subs    x12, x12, #1
+        b.ne    2b
+        add     x5, x5, x22
+        add     x6, x6, #16
+        subs    x7, x7, #1
+        b.ne    1b
+        lsl     x16, x16, #2                    // tokens
+        mul     x7, x27, x19
+        add     x7, x20, x7, lsl #2             // token 0's row of the stream
+        mov     x26, #0                         // token t
+.Lqm_token:
+        mov     x10, #(QM_B * 2)
+        mov     x15, sp
+        madd    x14, x26, x10, x15              // its gates
+        add     x15, x15, #QM_GT
+        lsl     x10, x10, #1
+        madd    x15, x26, x10, x15              // its sums
+        mul     x8, x27, x19
+        add     x8, x23, x8, lsl #2             // the norm's weights
+        add     x10, x28, x26, lsl #4
+        ldr     s26, [x10, x27, lsl #2]         // 1 / rms
+        mov     x10, x7
+        lsr     x4, x25, #4
+        cbz     x27, 3f
+        QM4R    0
+        b       4f
+3:      QM4R    1
+4:      add     x7, x7, x19, lsl #4             // the next token
+        add     x26, x26, #1
+        cmp     x26, x16
+        b.lo    .Lqm_token
+        add     x27, x27, #1
+        cmp     x27, #HC
+        b.lo    .Lqm_stream
+        ldr     x2, [x29, #QM_IN]               // the block's means, 16 values of
+        ldr     x5, [x29, #QM_BXB]              // each token at a time
+        add     x15, sp, #QM_GT
+        fmov    v26.4s, #0.25
+        lsl     x7, x19, #2
+        lsr     x4, x25, #4
+5:      mov     x10, x15
+        mov     x6, x5
+        mov     x8, x2                          // lines of two planes of the
+        add     x12, x2, x21                    // next input
+        ldr     x13, [x29, #QM_G]
+51:     QM4O    v16, v20
+        QM4O    v17, v21
+        QM4O    v18, v22
+        QM4O    v19, v23
+        stp     q16, q17, [x8]
+        stp     q18, q19, [x8, #32]
+        add     x8, x8, #64
+        stp     q20, q21, [x12]
+        stp     q22, q23, [x12, #32]
+        add     x12, x12, #64
+        subs    x13, x13, #1
+        b.ne    51b
+        add     x2, x2, x21, lsl #1
+        add     x15, x15, #64
+        add     x5, x5, #64
+        subs    x4, x4, #1
+        b.ne    5b
+        str     x2, [x29, #QM_IN]               // the next block
+        str     x5, [x29, #QM_BXB]
+        ldr     x6, [x29, #QM_UP]
+        lsr     x10, x25, #3
+        madd    x6, x10, x22, x6
+        str     x6, [x29, #QM_UP]
+        add     x20, x20, x25, lsl #2
+        add     x23, x23, x25, lsl #2
+        ldr     x4, [x29, #QM_LEFT]
+        subs    x4, x4, x25
+        str     x4, [x29, #QM_LEFT]
+        b.ne    .Lqm_block
+        mov     sp, x29
+        ADR_L   x9, q4pp
+        ldr     x9, [x9, #PP_ZBX]
+        cbz     x9, 9f
+        ldr     x6, [x29, #QM_BX]               // the tokens' rows of buf_bx = 0
+        ldr     x8, [x29, #QM_G]
+        mul     x8, x8, x19                     // 16 bytes each
+        movi    v0.4s, #0
+        mov     x10, x8
+6:      stp     q0, q0, [x6], #32
+        subs    x10, x10, #2
+        b.ne    6b
+        ADR_L   x9, gx_ract                     // the GPU's router reads their
+        ldr     x9, [x9]                        // rows of buf_bxb (x5 is past the
+        cbz     x9, 9f                          // first one now)
+        sub     x10, x5, x19, lsl #2
+        add     x11, x10, x8, lsl #4
+        mrs     x12, ctr_el0                    // DC CVAC, as gpu_cache_clean
+        ubfx    x12, x12, #16, #4
+        mov     x13, #4
+        lsl     x13, x13, x12                   // a line's bytes
+8:      dc      cvac, x10
+        add     x10, x10, x13
+        cmp     x10, x11
+        b.lo    8b
+        dsb     sy
+9:      ldp     x27, x28, [sp, #80]
+        ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #QM_SZ
+        ret
+
+// void q4_hn4_g(uint64 t0 x0, uint64 o x1): q4_hn4 with its adds to the
+// streams: o = 1 (the MLP's mixer): the outputs of O, the NPU's last matmul
+// (npu_gather4, into rows on the stack), by the attention mixer's weights
+// (PP_HW); 0: what q4_pf_hy_pass left (PP_AX), if anything
+q4_hn4_g:
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x29, sp
+        mov     x19, x0
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_DIM]
+        cbnz    x1, 1f
+        ADR_L   x9, q4pp
+        ldp     x1, x2, [x9, #PP_AX]
+        cbz     x1, 2f
+        mul     x11, x0, x10
+        add     x1, x1, x11, lsl #2
+        add     x2, x2, x0, lsl #4
+        b       2f
+1:      sub     x12, sp, x10, lsl #4            // four rows of dim values
+        and     sp, x12, #~63
+        mov     x1, #0
+        lsr     x2, x10, #2
+        mov     x3, sp
+        lsl     x4, x10, #2
+        mov     x5, #0
+        bl      npu_gather4
+        mov     x0, x19
+        mov     x1, sp
+        ADR_L   x9, q4pp
+        ldr     x2, [x9, #PP_HW]
+        add     x2, x2, x0, lsl #4
+2:
+        bl      q4_hn4
+        mov     sp, x29
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
+
+// void q4_pf_hy_pass(uint64 pos0 x0): before the attention mixer of the pass
+// from pos0: the outputs of the last layer's MLP (the pass's rows of buf_mbx,
+// buf_bx) into the streams with that mixer's norms (PP_AX: q4_hadd_lz,
+// q4_hn4), when q35_prefill left them (q4_hy_pend). Leaf, x9-x12.
+q4_pf_hy_pass:
+        ADR_L   x9, q4_hy_pend
+        ldr     x9, [x9]
+        cbz     x9, 1f
+        ADR_L   x9, q4pp
+        ADR_L   x10, g_ctx
+        ldr     x11, [x10, #CTX_BUF_BX]
+        ldr     x12, [x10, #CTX_BUF_INJF]
+        add     x12, x12, x0, lsl #4
+        stp     x11, x12, [x9, #PP_AX]
+1:      ret
+
+// void q4_pf_hy_done(void): the adds of PP_AX are made (q35_mixn). Leaf, x9.
+q4_pf_hy_done:
+        ADR_L   x9, q4pp
+        str     xzr, [x9, #PP_AX]
+        ret
+        .bss
+        .balign 8
+        .global q4_hy_pend, q4_pf_hy_done, q4_hn4_g
+q4_hy_pend: .skip 8                             // the MLP's outputs wait for the next mixer
+        .balign 64
+q4_inv: .skip   (NPU_BATCH * HC * 4)            // 1 / rms of the pass's streams (q4_hn4)
+        .text
+
 // void q4_sigt_fill(void): q4_sigt[h] = sigmoid of the fp16 value with the bits h, for all 65536 patterns, by
-// the steps QM4 took before the table (fcvtl, SIGMOID), so its lookups are those steps' bits: fp16 to f32 is
+// the steps the gates took before the table (fcvtl, SIGMOID), so its lookups are those steps' bits: fp16 to f32 is
 // exact, and every gate's logit on the NPU's path is an fp16 value of up's output planes. Once (q4_sigt_ok),
 // before a pass's first mixer on the NPU (q35_mixn). Leaf, clobbers x9-x12, v1-v7, v16, v18-v31.
         .global q4_sigt_fill
@@ -2371,7 +2707,8 @@ q4_pf_final:
         ldp     x29, x30, [sp], #16
         ret
 
-// void q4_pf_ple(const uint32 *toks x0, uint64 n x1, uint64 start x2): PLE on
+// int q4_pf_ple(const uint32 *toks x0, uint64 n x1, uint64 start x2, uint64
+// npu x3) -> 0, or the NPU's error (npu_mm_run): PLE on
 // the streams of tokens start .. n - 1 (start > 0: the ring and the context
 // as a snapshot at start left them, q35_snap, or a call for the tokens
 // before: q35_prefill calls it for each pass of its layer) in passes of up
@@ -2384,7 +2721,10 @@ q4_pf_final:
 // n q4_ple calls. With PLE's projections on the GPU (gpux.s: gpux_pple, the
 // bits of moe_dot4_bf16) a pass's first tokens take their keys and values
 // from there and only the others compute e, keys and values; with
-// --gpu-check all of them do, and the GPU's are compared (gpux_pcheck).
+// --gpu-check all of them do, and the GPU's are compared (gpux_pcheck). With
+// npu = 1 the tokens, a pass on the NPU, take their keys and values from one
+// matmul there (npu.s: npu_ple), in fp16 from e in fp16; its items run by four
+// tokens (q4_pes_item, q4_pgs_item).
 q4_pf_ple:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -2400,6 +2740,7 @@ q4_pf_ple:
         ldr     x23, [x19, #CTX_DIM]
         ADR_L   x24, q4pp
         str     x20, [x24, #PP_TOKS]
+        str     x3, [x24, #PP_NPU]
         ldr     x9, [x19, #CTX_DESC7]
         ldr     w10, [x22, #HDR7_PLE]
         add     x9, x9, x10, lsl #7
@@ -2414,15 +2755,38 @@ q4_pf_ple:
 2:      cmp     x25, x21
         b.hs    6f
         sub     x26, x21, x25
+        ldr     x10, [x24, #PP_NPU]
         cmp     x26, #MAX_BATCH
+        ccmp    x10, #0, #0, hi
         mov     x9, #MAX_BATCH
-        csel    x26, x26, x9, ls                // B
+        csel    x26, x26, x9, ne                // B
         str     x25, [x24, #PP_POS0]
         str     x26, [x24, #PP_B]
         ldr     x9, [x19, #CTX_BUF_MH]
-        mul     x10, x25, x23
-        add     x9, x9, x10, lsl #4
+        mul     x11, x25, x23
+        add     x9, x9, x11, lsl #4
         str     x9, [x24, #PP_HROW]
+        cbz     x10, 20f
+        str     xzr, [x24, #PP_G]               // on the NPU
+        stp     xzr, xzr, [x24, #PP_GN]
+        mov     x0, #NPU_M_PLE
+        mov     x1, x26
+        mov     x2, #NPU_L_PLE
+        mov     x3, #0
+        bl      npu_mm_in
+        ADR_L   x0, q4_pes_item                 // e of each token, into its input
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        mov     x0, #NPU_L_PLE
+        bl      npu_mm_run
+        cbnz    x0, 7f                          // the NPU's error
+        ADR_L   x0, q4_pgs_item
+        add     x1, x26, #3
+        lsr     x1, x1, #2
+        bl      tp_for
+        b       22f
+20:
         mov     x0, x25                         // the first g tokens' keys and
         mov     x1, x26                         // values on the GPU (x1: their
         bl      gpux_pple                       // rows); with --gpu-check the
@@ -2473,7 +2837,7 @@ q4_pf_ple:
 21:     ADR_L   x0, q4_pg_item
         mov     x1, x26
         bl      tp_for
-        ADR_L   x0, q4_pc_item
+22:     ADR_L   x0, q4_pc_item
         mov     x1, x26
         bl      tp_for
         cmp     x26, #PLE_RING                  // the last PLE_RING rows into
@@ -2503,7 +2867,8 @@ q4_pf_ple:
 6:      mov     x0, x20                         // the next token's context
         mov     x1, x21
         bl      q4_ple_ctx
-        ldp     x27, x28, [sp, #80]
+        mov     x0, #0
+7:      ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
@@ -2550,6 +2915,121 @@ q4_pe_item:
         bl      q4_ctx_at
         bl      q4_e
         ldp     x29, x30, [sp], #16
+        ret
+
+// void q4_pes_item(uint64 g x0): q4_pe_item of tokens 4 g .. 4 g + 3 of a pass
+// on the NPU (fewer in the last group), and their e into the matmul's input
+q4_pes_item:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, q4pp
+        ldr     x20, [x9, #PP_B]
+        add     x10, x19, #4
+        cmp     x20, x10
+        csel    x20, x20, x10, lo               // the group's end
+        mov     x21, x19
+1:      mov     x0, x21
+        bl      q4_pe_item
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    1b
+        ADR_L   x9, g_ctx
+        ldr     x22, [x9, #CTX_DIM]
+        ldr     x21, [x9, #CTX_BUF_BPE]
+        mul     x10, x19, x22
+        add     x21, x21, x10, lsl #2           // their rows
+        sub     x10, x20, x19
+        cmp     x10, #4
+        b.lo    2f
+        mov     x0, x19
+        mov     x1, x21
+        lsl     x2, x22, #2
+        mov     x3, #0
+        lsr     x4, x22, #3
+        bl      npu_scatter4
+        b       9f
+2:      mov     x0, x19
+        mov     x1, x21
+        mov     x2, #0
+        lsr     x3, x22, #3
+        bl      npu_scatter
+        add     x21, x21, x22, lsl #2
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.lo    2b
+9:      ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void q4_pgs_item(uint64 g x0): the keys and values of tokens 4 g .. 4 g + 3
+// (fewer in the last group) from the NPU's outputs into their rows of buf_bhg
+// and buf_bpv, then q4_pg_item of each
+q4_pgs_item:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        lsl     x19, x0, #2                     // t0
+        ADR_L   x9, q4pp
+        ldr     x20, [x9, #PP_B]
+        add     x10, x19, #4
+        cmp     x20, x10
+        csel    x20, x20, x10, lo               // the group's end
+        ADR_L   x9, g_ctx
+        ldr     x22, [x9, #CTX_DIM]
+        mul     x10, x19, x22
+        ldr     x23, [x9, #CTX_BUF_BHG]
+        add     x23, x23, x10, lsl #4           // their keys (HC dim)
+        ldr     x24, [x9, #CTX_BUF_BPV]
+        add     x24, x24, x10, lsl #2           // their values (dim)
+        sub     x10, x20, x19
+        cmp     x10, #4
+        b.lo    2f
+        mov     x0, x19
+        mov     x1, #0
+        mov     x2, x22                         // (planes of 4)
+        mov     x3, x23
+        lsl     x4, x22, #4
+        mov     x5, #0
+        bl      npu_gather4
+        mov     x0, x19
+        mov     x1, x22
+        lsr     x2, x22, #2
+        mov     x3, x24
+        lsl     x4, x22, #2
+        mov     x5, #0
+        bl      npu_gather4
+        b       4f
+2:      mov     x21, x19
+3:      mov     x0, x21
+        mov     x1, #0
+        mov     x2, x22
+        mov     x3, x23
+        mov     x4, #0
+        bl      npu_gather
+        mov     x0, x21
+        mov     x1, x22
+        lsr     x2, x22, #2
+        mov     x3, x24
+        mov     x4, #0
+        bl      npu_gather
+        add     x23, x23, x22, lsl #4
+        add     x24, x24, x22, lsl #2
+        add     x21, x21, #1
+        cmp     x21, x20
+        b.lo    3b
+4:      mov     x0, x19
+        bl      q4_pg_item
+        add     x19, x19, #1
+        cmp     x19, x20
+        b.lo    4b
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
         ret
 
 // (w0, w1, w2) q4_ctx_at(const uint32 *toks x0, uint64 p x1): q4_e's context
@@ -2795,11 +3275,9 @@ q4_bmm:
 
 q4_bmm_item:
         ADR_L   x9, q4pp
-        ldr     x5, [x9, #PP_B]                 // few tokens (--mtp-spec) and BF16
-        ldr     x10, [x9, #PP_W16]              // rows: each row once for all of
-        cbz     x10, 1f                         // them (bf16_rows, the same bits)
-        cmp     x5, #SPEC_BMAX
-        b.hi    1f
+        ldr     x5, [x9, #PP_B]                 // BF16 rows: each row widened
+        ldr     x10, [x9, #PP_W16]              // once for four tokens
+        cbz     x10, 1f                         // (bf16_rows, the same bits)
         ldr     x3, [x9, #PP_K]
         lsl     x11, x0, #5                     // first row
         mul     x12, x11, x3
@@ -2893,7 +3371,7 @@ q4_sigt_ok:     .skip   8
         .p2align 3
 q4_mvp: .skip   48
 q4_mxp: .skip   24                              // q4_mix's items: the norm's weights, out; q4_add's y
-q4pp:   .skip   176
+q4pp:   .skip   184
 q4_bf16: .skip  16 * (Q4BF_MAX + 1)             // pairs of F32 rows, their BF16 copy (PLE's key and
                                                 // value, the indexer's); a zero pair ends them
 q4_r16: .skip   16 * Q4R16_MAX                  // per layer: the router's BF16 rows, b and a's (R16)

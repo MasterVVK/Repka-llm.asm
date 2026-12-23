@@ -227,17 +227,24 @@
 // --- Limits ---
         .equ MAX_THREADS,       64
         .equ MAX_LAYERS,        64              // size of the per-layer KV offset table
-        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* / q4k_4x4b_u* keep a 68 / 80 KiB group on it
+        .equ WORKER_STACK_SIZE, 262144          // matmul_q4_0_4x4b_u* keep a 68 KiB group on it, matmulgn.s up to 88 KiB
         .equ MAX_PROMPT_TOKENS, 262144          // the token buffer of a prompt (1 MB)
         .equ NPU_MAX_PROMPT,    8192            // the longest prompt whose attention the NPU runs
         .equ MAX_GEN_TOKENS,    8192
         .equ Q8_MAX_K,          16384
         .equ MAX_BATCH,         32              // prompt tokens per weight pass, at most
+        .equ GX_SHARE_AUTO,     255             // --gpu-share auto (gpux.s)
         .equ NPU_BATCH,         256             // with --npu (npu.s): the fp16 tiles of
                                                 // the NPU need passes of a few hundred
         .equ NPU_MIN_B,         16              // smaller passes stay on the CPU
-        .equ NPU_MIN_HYB,       36              // v6, v7: and prompts of less (--npu-min):
-                                                // the CPU's are faster up to about 40
+        .equ NPU_M_PLE,         9               // PLE's keys and values (npu.s: npu_ple):
+        .equ NPU_L_PLE,         MAX_LAYERS      // the matmul, the layer of its block
+        .equ NPU_XT,            8               // npux.s: tasks of a core in a job at most
+        .equ GPU_MIN_HYB,       128             // v6, v7 with --gpu: prompts of less without
+                                                // the GPU (--gpu-min)
+        .equ NPU_MIN_HYB,       34              // v6, v7: and prompts of less (--npu-min):
+                                                // the CPU's are faster up to about 28 with
+                                                // side threads (threads.s), 39 without
         // Tokens per pass unless --batch (tp_init, main.s): 24 on one or four
         // A76, 2-6% faster there than 16, which stays best on the A55 and on
         // two or three A76; and a last pass of up to BATCH_MERGE tokens joins
@@ -437,7 +444,7 @@
         .equ XS_ARENA,  24              // the slots
         .equ XS_EB,     32              // bytes of an expert (a slot), then of its gate/up
         .equ XS_GUB,    40
-        .equ XS_BASE,   48              // xs_run: the position of its job's item 0
+        .equ XS_PN,     48              // a prompt's pass: its tokens
         .equ XS_NL,     56              // layers, 0: no store
         .equ XS_NEXP,   64
         .equ XS_KEYS,   72              // layers x experts; an expert's key is l * XS_NEXP + e

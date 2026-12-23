@@ -3,8 +3,10 @@
 after another; each answer's tokens and the logits after the prompt are compared with those written there.
 
 REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "logits_md5", "n" (tokens to ask for, else as
-many as the answer has), "strict": false (a reference from another way of computing: what differs is only told) and
-"from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike).
+many as the answer has), "strict": false (a reference from another way of computing: what differs is only told),
+"from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike) and
+"stop": true (when its answer is wrong nothing more is asked) and
+"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer).
 LOGITS: a file for --dump-logits, written anew by every prompt and removed at the end.
 Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine.
 """
@@ -72,9 +74,11 @@ for r in REF:
     s = f"all {len(got)} tokens as they have to be" if full else f"{'OTHER TOKENS' if strict else 'other tokens'} from number {same} of {len(want)}"
     say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known) in {end['prompt_s']:.2f} s, "
         f"answer {end['tokens']} in {end['decode_s']:.2f} s = {(end['tokens'] - 1) / max(end['decode_s'], 1e-9):.2f} a second"
+        + (f", the first {r['mark']} at {(r['mark'] - 1) / (at[r['mark'] - 1] - at[0]):.2f} a second" if 1 < r.get("mark", 0) <= len(at) else "")
         + (f", the longest wait for one {gaps[-1] * 1000:.0f} ms" if gaps else ""))
     for line in text.decode("utf-8", "replace").split("\n"): say("  > " + line)
     if not full: say("ask: tokens " + ",".join(map(str, got)))
+    if wrong and r.get("stop"): say("ask: a wrong answer: nothing more is asked"); break
 p.stdin.close()
 rc = p.wait()
 if os.path.exists(LOGITS): os.remove(LOGITS)

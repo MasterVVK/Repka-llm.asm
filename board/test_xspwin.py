@@ -95,6 +95,13 @@ def mmc_there(c): c.during(lambda: c.b.klines(MMC)); return c.finish(3, ["STOP i
 @case
 def mmc_here(c): c.during(lambda: c.a.klines(MMC)); return c.finish(3, ["STOP in pack: the kernel's log: .*CQE recovery", "not finished: removed"])
 @case
+def clock(c):                                   # the kernel has started the disk anew, at its own clock
+    c.what.update(MMC="mmc0", CLOCK=150000000)
+    c.during(lambda: c.a.mmc(200000000, 12))
+    return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "STOP in pack: the clock of mmc0 is 200000000 Hz, not 150000000", "not finished: removed"])
+@case
+def clock_before(c): c.what.update(MMC="mmc0", CLOCK=150000000); c.a.mmc(200000000, 11); c.start(); return c.finish(2, ["the clock of mmc0 is 200000000 Hz, not 150000000: not started"])
+@case
 def hot_there(c): c.during(lambda: c.b.temp(1, 86)); return c.finish(3, ["STOP in pack: root@model: bigcore0-thermal at 86 C", "not finished: removed"])
 @case
 def hot_here(c): c.during(lambda: c.a.temp(2, 85)); return c.finish(6, ["STOP in pack: bigcore1-thermal at 85 C", "not finished: removed"])
