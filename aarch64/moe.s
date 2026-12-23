@@ -261,7 +261,10 @@ moe_repack:
 3:      bl      repack_iq4xs_4x4
         b       2f
 1:      bl      repack_q4k_4x4
-2:      and     x0, x19, #~4095                 // from the page of the first row
+2:      mov     x0, x19                         // (none of the parts that xs_small keeps)
+        mov     x1, x24
+        bl      xs_gone
+        and     x0, x19, #~4095                 // from the page of the first row
         sub     x1, x19, x0
         add     x1, x1, x24
         stp     x0, x1, [sp, #-16]!

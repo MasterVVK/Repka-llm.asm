@@ -26,6 +26,9 @@
 //   when the next one names its experts, with no job running.
 // - The --xs-keep most popular experts keep their slots for good. With just
 //   these on a slow second disk it is read at the start only.
+// - What the engine reads from the model's file where it is (norms, routers, all
+//   that has no copy of its own) becomes the process's own memory at the start:
+//   xs_small.
 // - --load-rate: a disk that fails when it is read fast is read one request at
 //   a time and at that pace: the mapped files, into the page cache before they
 //   are used (xs_warm), and the second disk's experts of the start.
@@ -67,11 +70,13 @@
         .equ O_DIRECT,  0x10000
         .equ SYS_nanosleep, 101
         .equ SYS_fadvise64, 223
+        .equ SYS_mprotect, 226
         .equ SYS_preadv2, 286
         .equ RWF_NOWAIT, 8
         .equ POSIX_FADV_RANDOM, 1
         .equ XS_WARM,   (1 << 20)               // xs_warm's request
         .equ XS_SLACK,  50000000                // ns of delay that xs_pace makes up for
+        .equ XS_PAGES,  (1 << 21)               // of the model's file, 8 GiB: xs_small
 
         // a request, a cache line
         .equ XR_DST,    0
@@ -121,7 +126,7 @@
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
-        .global xs_parse_cpus, xs_warm
+        .global xs_parse_cpus, xs_warm, xs_gone
 
 // void xs_open(void): for a model whose experts are in store files: the files
 // of --xs and --xs2 checked against it, memory for --xs-mem MiB of experts, the
@@ -383,6 +388,7 @@ xs_open:
         b.lo    23b
         str     x21, [x19, #XS_NL]              // open
         bl      xs_fill
+        bl      xs_small
 .Lxo_ret:
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
@@ -808,6 +814,163 @@ xs_io_main:
         mov     w10, #-1
         ldaddal w10, w11, [x26]
         b       3b
+
+// void xs_gone(void *p x0, uint64 bytes x1): rows of the model's file that have
+// a copy elsewhere, or are not to be kept: the whole pages of them are none of
+// xs_small's. Other addresses: nothing. Leaf, x9-x15.
+xs_gone:
+        ADR_L   x9, g_ctx
+        ldr     x10, [x9, #CTX_MMAP_BASE]
+        ldr     x11, [x9, #CTX_MMAP_SIZE]
+        subs    x0, x0, x10
+        b.lo    9f
+        cmp     x0, x11
+        b.hs    9f
+        add     x1, x0, x1
+        cmp     x1, x11
+        csel    x1, x1, x11, lo
+        add     x0, x0, #4095
+        lsr     x0, x0, #12
+        lsr     x1, x1, #12
+        mov     x12, #XS_PAGES
+        cmp     x1, x12
+        csel    x1, x1, x12, lo
+        ADR_L   x12, xs_gones
+        mov     x15, #1
+1:      cmp     x0, x1
+        b.hs    9f
+        lsr     x13, x0, #6
+        ldr     x14, [x12, x13, lsl #3]
+        lsl     x9, x15, x0
+        orr     x14, x14, x9
+        str     x14, [x12, x13, lsl #3]
+        add     x0, x0, #1
+        b       1b
+9:      ret
+
+// xs_next: from page x0 on, x0 = the first page of the file that is not one of
+// xs_gone's and x1 = the end of its run, below x21 (x0 >= x21: none). Leaf, x9, x10.
+xs_next:
+        ADR_L   x9, xs_gones
+1:      cmp     x0, x21
+        b.hs    9f
+        lsr     x10, x0, #6
+        ldr     x10, [x9, x10, lsl #3]
+        lsr     x10, x10, x0
+        tbz     x10, #0, 2f
+        add     x0, x0, #1
+        b       1b
+2:      mov     x1, x0
+3:      add     x1, x1, #1
+        cmp     x1, x21
+        b.hs    9f
+        lsr     x10, x1, #6
+        ldr     x10, [x9, x10, lsl #3]
+        lsr     x10, x10, x1
+        tbz     x10, #0, 3b
+9:      ret
+
+// void xs_small(void): the parts of the model's file that are read where they are
+// become this process's own pages, written over with what they hold. In the page
+// cache they are the first to go while the experts fill the memory, and then the
+// first prompt waits for them one by one: 20 s with the file on a slow disk. Not
+// the rows that have a copy, not the LM head, not the embedding, of which a row
+// here and there is read.
+xs_small:
+        stp     x29, x30, [sp, #-64]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        ADR_L   x20, g_ctx
+        ldr     x9, [x20, #CTX_MMAP_SIZE]
+        add     x21, x9, #4095
+        lsr     x21, x21, #12                   // pages of the file
+        cmp     x21, #(XS_PAGES >> 12), lsl #12
+        b.hi    9f
+        ADR_L   x9, g_lmh_ptr                   // the LM head is the file's last part
+        ldr     x0, [x9]                        // (scripts/xs_plan.py)
+        ldp     x9, x10, [x20, #CTX_MMAP_BASE]
+        add     x9, x9, x10
+        sub     x1, x9, x0
+        bl      xs_gone
+        .ifdef  XS_TEST_GONE                    // tests: whoever reads a row that has a
+        mov     x22, #0                         // copy, or the LM head, in the file is
+20:     lsr     x9, x22, #6                     // ended
+        ADR_L   x10, xs_gones
+        ldr     x9, [x10, x9, lsl #3]
+        lsr     x9, x9, x22
+        tbz     x9, #0, 21f
+        ldr     x0, [x20, #CTX_MMAP_BASE]
+        add     x0, x0, x22, lsl #12
+        mov     x1, #4096
+        mov     x2, #0
+        SYSCALL SYS_mprotect
+21:     add     x22, x22, #1
+        cmp     x22, x21
+        b.lo    20b
+        .endif
+        ldr     x0, [x20, #CTX_EMB_PTR]
+        ldr     x1, [x20, #CTX_VOCAB_SIZE]
+        ADR_L   x9, g_emb_rs
+        ldr     x9, [x9]
+        mul     x1, x1, x9
+        bl      xs_gone
+        mov     x22, #0                         // all of them asked for, so that they
+1:      mov     x0, x22                         // come together
+        bl      xs_next
+        cmp     x0, x21
+        b.hs    2f
+        mov     x22, x1
+        sub     x1, x1, x0
+        lsl     x1, x1, #12
+        ldr     x9, [x20, #CTX_MMAP_BASE]
+        add     x0, x9, x0, lsl #12
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        b       1b
+2:      mov     x22, #0
+        mov     x19, #0                         // pages
+3:      mov     x0, x22
+        bl      xs_next
+        cmp     x0, x21
+        b.hs    5f
+        mov     x22, x1
+        sub     x24, x1, x0
+        add     x19, x19, x24
+        lsl     x24, x24, #12
+        ldr     x9, [x20, #CTX_MMAP_BASE]
+        add     x23, x9, x0, lsl #12
+        mov     x0, x23
+        mov     x1, x24
+        mov     x2, #PROT_RW
+        SYSCALL SYS_mprotect
+        cbnz    x0, 3b                          // (they stay as they are)
+        mov     x9, x23
+        add     x10, x23, x24
+4:      ldrb    w11, [x9]
+        strb    w11, [x9]
+        add     x9, x9, #4096
+        cmp     x9, x10
+        b.lo    4b
+        mov     x0, x23
+        mov     x1, x24
+        mov     x2, #PROT_READ
+        SYSCALL SYS_mprotect
+        b       3b
+5:      mov     x0, #2
+        ADR_L   x1, xs_m_s1
+        bl      write_cstr
+        lsr     x1, x19, #8
+        mov     x0, #2
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_s2
+        bl      write_cstr
+9:      ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #64
+        ret
 
 // uint64 xs_victim(void) -> x0 = the expert (key) with the lowest score of
 // those that may lose their slot, the first of equal ones, or -1. A prompt has
@@ -1666,6 +1829,8 @@ xs_m_f4: .asciz " MiB, read in "
 xs_m_f5: .asciz " ms\n"
 xs_m_f6: .asciz " ms, "
 xs_m_f7: .asciz " of them stay\n"
+xs_m_s1: .asciz "[asm-llm] the model's small parts: "
+xs_m_s2: .asciz " MiB that stay in memory\n"
 xs_m_r1: .asciz "[asm-llm] experts: read "
 xs_m_r2: .asciz " of "
 xs_m_r3: .asciz " for the prompt, "
@@ -1690,5 +1855,7 @@ xs_due: .skip 8                                 // xs_pace: ns, when the bytes r
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
 xs_late: .skip XS_NMAX * 4
+        .balign 64
+xs_gones: .skip XS_PAGES / 8                    // xs_gone: a bit for each page of the file
         .balign 64
 xs_rings: .skip XS_DEVS * (XS_RING << XR_SHIFT)

@@ -1197,7 +1197,12 @@ transformer_forward:
         ADR_L   x9, tf_mode                     // mtp_step: the streams given,
         ldr     x9, [x9]                        // layers tf_first .. tf_end - 1
         cbnz    x9, 1f
-        // 1. embedding row (tied with the LM head) -> buf_x
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the reads of this token's rows of
+        cbz     x0, 0f                  // the n-gram table and of the embedding
+        cbz     x20, 0f                 // start together (at position 0 its
+        mov     w0, w23                 // context comes from q4_streams)
+        bl      q4_ple_prefetch
+0:      // 1. embedding row (tied with the LM head) -> buf_x
         ADR_L   x2, g_emb_rs
         ldr     x2, [x2]
         ldr     x0, [x19, #CTX_EMB_PTR]
@@ -1205,10 +1210,11 @@ transformer_forward:
         ldr     x1, [x19, #CTX_BUF_X]
         mov     x2, x21
         bl      emb_row
-        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the streams of the residual,
-        cbz     x0, 1f                  // and the reads of this token's rows
-        mov     x0, x20                 // of the n-gram table started
+        ldr     x0, [x19, #CTX_IS_Q4]   // v7: the streams of the residual
+        cbz     x0, 1f
+        mov     x0, x20
         bl      q4_streams
+        cbnz    x20, 1f
         mov     w0, w23
         bl      q4_ple_prefetch
 1:

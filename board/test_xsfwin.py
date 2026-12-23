@@ -127,7 +127,7 @@ def recovery(n, apart=20): return "".join(f"[{200 + i * apart:5d}.000000] mmc0: 
 def copied(c):
     there = c.d + "/copy.xs0"
     shutil.copy(c.what["XS0"], there); c.files = [there]
-    for r in c.ref: r["stop"] = True
+    for r in c.ref: r.update(stop=True, mark=2)
     c.what.update(COPY=there, FIRST_WRONG=1, EMMC_MAX=0, WORN="mmcblk0", WORN_MMC="mmc0", WORN_MAX=16000, SPARE=15, SPARE_FAST=3, RUNS="(optane emmc again)", run_optane="()", run_emmc=f"(--xs {there})", run_again="()")
     c.what["SIZES"] = c.what["SIZES"][:-1] + f' {os.path.getsize(there)} {there}"'
 GONE = "copy.xs0 is not needed any more: removed"
@@ -139,7 +139,7 @@ def copy_ok(c):
         c.seen = any(f.startswith(c.what["COPY"]) for f in fds)
         c.a.klines(recovery(15)); c.a.mmc(200000000, 26); c.a.stat("mmcblk0", 900, 1000 + 20000000)
     c.during(look, 2, "emmc")
-    return c.finish(0, ["optane: 0 MB read from mmcblk0", "15 of the 15 that this window may live with", "emmc: 10240 MB read from mmcblk0 in this window, 15 errors", "again: ask: .* 2 of 2 as they", "every answer is that of", GONE]) + ([] if c.seen else ["the engine has not opened the copy"])
+    return c.finish(0, ["optane: 0 MB read from mmcblk0", "15 of the 15 that this window may live with", "emmc: 10240 MB read from mmcblk0 in this window, 15 errors", "again: ask: .* 2 of 2 as they", "optane: ask: p6: .*, the first 2 at [0-9.]+ a second, the longest", "every answer is that of", GONE]) + ([] if c.seen else ["the engine has not opened the copy"])
 @case
 def copy_wrong(c): copied(c); c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["optane: ask: a wrong answer: nothing more is asked", "a wrong answer: nothing more is run", "not as they have to be: optane\n", GONE]) + (["another run"] if "== emmc" in c.text() else [])
 @case

@@ -846,9 +846,24 @@ q4_ple_prefetch:
 // eos): --mtp-spec asks for the rows of a pass's tokens as each is known,
 // while the MTP block makes the drafts after it (the PLE layer is the second:
 // asked for at the pass's start, reads from the eMMC are waited for there).
+// With them the page of the token's row of the embedding.
 q4_ple_ask:
         stp     x29, x30, [sp, #-176]!
         stp     x19, x20, [sp, #16]
+        str     w0, [sp, #160]
+        stp     w1, w2, [sp, #164]
+        ADR_L   x9, g_emb_rs
+        ldr     x9, [x9]
+        ADR_L   x19, g_ctx
+        ldr     x10, [x19, #CTX_EMB_PTR]
+        umaddl  x0, w0, w9, x10
+        add     x1, x0, x9
+        and     x0, x0, #~4095
+        sub     x1, x1, x0
+        mov     x2, #MADV_WILLNEED
+        bl      sys_madvise
+        ldr     w0, [sp, #160]
+        ldp     w1, w2, [sp, #164]
         ADR_L   x19, g_ctx
         ldr     x9, [x19, #CTX_Q4F]
         tbz     x9, #1, 9f                      // Q4F_PLE
@@ -1312,8 +1327,13 @@ rb_index:
         ret
 
 // void q4_pageout(void *p x0, uint64 bytes x1): MADV_PAGEOUT on the whole
-// pages inside. Leaf (tail call).
+// pages inside; xs_small does not keep them.
 q4_pageout:
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      xs_gone
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
         add     x1, x0, x1
         add     x0, x0, #4095
         and     x0, x0, #~4095
