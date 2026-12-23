@@ -227,6 +227,9 @@ _start:
         FLAG    flg_xscheck, .Lopt_xscheck
         FLAG    flg_xskeep, .Lopt_xskeep
         FLAG    flg_xsawake, .Lopt_xsawake
+        FLAG    flg_xsguess, .Lopt_xsguess
+        FLAG    flg_xsguessn, .Lopt_xsguessn
+        FLAG    flg_xsguessmin, .Lopt_xsguessmin
         FLAG    flg_loadrate, .Lopt_xsrate
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
@@ -454,6 +457,22 @@ _start:
         str     x0, [x1]
         b       .Lnext
         .endr
+.Lopt_xsguess: NEXT_ARG x0           // xguess.s
+        ADR_L   x1, xg_path
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_xsguessn: NEXT_ARG x0
+        bl      parse_u64
+        ADR_L   x1, xg_opt_n
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_xsguessmin: NEXT_ARG x0
+        bl      parse_dec
+        fmov    w0, s0
+        orr     x0, x0, #(1 << 32)
+        ADR_L   x1, xg_opt_min
+        str     x0, [x1]
+        b       .Lnext
 .Lopt_xscpus: NEXT_ARG x0            // a list: 0-3 or 0,1
         bl      xs_parse_cpus
         cbz     x0, .Lusage
@@ -584,6 +603,7 @@ _start:
         ldr     x0, [x24, #O_TOKENIZE]  // a model whose experts are on disk
         cbnz    x0, .Lxs_ready
         bl      xs_open
+        bl      xg_open                 // --xs-guess (xguess.s)
         ldr     x0, [x24, #O_GPU]       // (their rows are not where --gpu reads)
         cbz     x0, .Lxs_ready
         ADR_L   x0, xs_st
@@ -1504,6 +1524,7 @@ _start:
         ADR_L   x1, msg_close_nl
         bl      write_cstr
         bl      xs_report               // the experts read from disk
+        bl      xg_report
 .Lmtp_report:
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats
         cbz     x0, 76f
@@ -1922,6 +1943,7 @@ _start:
         mov     x2, #40
         bl      sys_write_all
         bl      xs_report               // the experts read from disk
+        bl      xg_report
         b       .Lsrv_loop
 .Lsrv_exit:
         ldr     x0, [x24, #O_GPU]
@@ -2949,6 +2971,9 @@ flg_xsthr: .asciz "--xs-threads"
 flg_xscheck: .asciz "--xs-check"
 flg_xskeep: .asciz "--xs-keep"
 flg_xsawake: .asciz "--xs-awake"
+flg_xsguess: .asciz "--xs-guess"
+flg_xsguessn: .asciz "--xs-guess-n"
+flg_xsguessmin: .asciz "--xs-guess-min"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
@@ -3088,6 +3113,9 @@ msg_usage:
         .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
         .ascii "  --xs-keep <n>        With --xs: the n most popular experts stay in memory (default 0), for a slow second disk\n"
         .ascii "                       that holds just these\n"
+        .ascii "  --xs-guess <file>    With --xs and --mtp-spec: an expert that a layer of an answer will miss is guessed and read\n"
+        .ascii "                       before the layer names it; --xs-guess-n <n>: so many a layer at most (1-8), --xs-guess-min\n"
+        .ascii "                       <m>: by this margin at least (both: default as the file has it)\n"
         .ascii "  --xs-awake <ms>      With --xs2: 4 KiB of the second disk read after so many ms without a row of the n-gram table to\n"
         .ascii "                       ask for, while a prompt or an answer is made: for a disk whose controller falls asleep\n"
         .ascii "                       between them (default 0: never)\n"

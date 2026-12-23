@@ -132,7 +132,7 @@
         .global xs_open, xs_need, xs_gu, xs_dn, xs_gu_at, xs_dn_at, xs_st, xs_report
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
-        .global xs_opt_awake, xs_awake
+        .global xs_opt_awake, xs_awake, xs_fail, xs_pread, xs_load
         .global xs_parse_cpus, xs_warm, xs_gone
 
 // void xs_open(void): for a model whose experts are in store files: the files
@@ -1061,24 +1061,40 @@ xs_pin:
         ret
 
 // void xs_unpin(void): the pinned experts may lose their slots, unless they
-// have already (a prompt's) or stay (--xs-keep). Leaf, x9-x15.
+// have already (a prompt's) or stay (--xs-keep). Those whose rows are still on
+// their way stay pinned: guesses that no job has waited for (xguess.s). Leaf,
+// x9-x18.
 xs_unpin:
         ADR_L   x9, xs_st
         ldp     x10, x11, [x9, #XS_PINS]
-        str     xzr, [x9, #XS_NPIN]
-        cbz     x11, 2f
+        mov     x18, #0
+        cbz     x11, 5f
         ldr     x12, [x9, #XS_WHERE]
         ldr     x13, [x9, #XS_RM]
-        ldr     x9, [x9, #XS_SEEN]
+        ldr     x16, [x9, #XS_FLAGS]
+        ldr     x17, [x9, #XS_SEEN]
+        mov     x18, x10                        // those that stay pinned
 1:      ldr     w14, [x10], #4
         ldr     w15, [x12, x14, lsl #2]
         cbz     w15, 3f
-        ldrb    w15, [x9, x14]
+        sub     w15, w15, #1
+        add     x15, x16, x15, lsl #XF_SHIFT
+        ldar    x15, [x15]
+        and     x15, x15, x15, lsr #32          // both parts' flags
+        tbz     x15, #0, 2f
+        ldrb    w15, [x17, x14]
         tbnz    w15, #1, 3f                     // (it stays)
         str     wzr, [x13, x14, lsl #2]
+        b       3f
+2:      str     w14, [x18], #4
 3:      subs    x11, x11, #1
         b.ne    1b
-2:      ret
+        ldr     x10, [x9, #XS_PINS]
+        sub     x18, x18, x10
+        lsr     x18, x18, #2
+        str     x18, [x9, #XS_NPIN]
+5:      str     x18, [x9, #XS_NFLY]
+        ret
 
 // int xs_load(uint32 key w0) -> x0 = 0, or -1 when no slot can be had: the
 // expert gets one, pinned, and its reads go to its disk's threads

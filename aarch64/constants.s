@@ -475,6 +475,7 @@
         .equ XS_TOLD,   280             // u64 bytes read that a report has counted
         .equ XS_KEEP,   288             // the most popular experts that stay in memory
         .equ XS_LIM,    296             // a prompt: the keys up to its layer's last one, 0: no prompt
+        .equ XS_NFLY,   304             // the pins that xs_unpin left: guesses still being read
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
         .equ XS_EL,     384             // xs_early: the layer it reads for, 0: none,
         .equ XS_ET,     392             // the prompt's tokens whose experts it has looked

@@ -1413,6 +1413,8 @@ q35_prefill:
         ldr     x3, [x19, #CTX_BUF_BINJ]
         mov     x4, #0
         bl      q4_pf_mix
+        ldr     x0, [sp, #QF_START]             // --xs-guess: experts of an answer's
+        bl      xg_ahead                        // pass read before the layer names them
         MPROF   9
         b       12f
 11:     ADR_L   x0, norm_item                   // (and the q8b slots)
@@ -1693,6 +1695,8 @@ q35_prefill:
         bl      tp_for
 15:     ldr     x0, [sp, #QF_START]             // --xs: its experts that are not in
         bl      xs_early                        // memory, read from now on (xstore.s)
+        ldr     x0, [sp, #QF_START]
+        bl      xg_after                        // (--xs-guess: the next layer's)
         MPROF   21
         ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26
