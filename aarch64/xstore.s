@@ -1832,12 +1832,28 @@ xs_early:
         ADR_L   x9, xs_st
         ldr     x10, [x9, #XS_NL]
         cmp     x24, x10
-        ccmp    x24, #0, #4, lo
-        b.eq    1f
-        sub     x10, x20, x0                    // the prompt's tokens
-        cmp     x10, #XS_PMIN
-        b.hs    2f
+        b.hs    1f
+        sub     x10, x20, x0                    // the tokens of all passes: an
+        cmp     x10, #MOE_SMALL                 // answer's, in this one
+        ccmp    x10, x26, #0, ls
+        b.eq    10f
+        cmp     x10, #XS_PMIN                   // or a prompt's
+        ccmp    x24, #0, #4, hs
+        b.ne    2f
 1:      ret
+10:     stp     x29, x30, [sp, #-32]!           // moe_few's choices and reads
+        str     x0, [sp, #16]                   // now, the rest of it later
+        bl      q35_shift
+        mov     x0, x24
+        ldr     x1, [x27, #D_ROUTER]
+        add     x1, x1, x22
+        mov     x2, x26
+        bl      moe_few_ask
+        ldr     x0, [sp, #16]
+        neg     x0, x0
+        bl      q35_shift
+        ldp     x29, x30, [sp], #32
+        ret
 2:      stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]

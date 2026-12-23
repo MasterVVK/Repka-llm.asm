@@ -25,7 +25,7 @@
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
         .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
-        .global moe_rrest_item
+        .global moe_rrest_item, moe_few_ask
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -513,6 +513,10 @@ moe_ffn:
 // the layer's experts are not those of these kernels (repacked Q4_K or
 // IQ4_XS gate/up, Q5_K down) or the sizes exceed the buffers; the caller
 // then runs moe_ffn per token.
+//
+// int moe_few_ask(as moe_few's): moe_few up to the union and xs_need, for
+// xs_early (xstore.s), before the shared expert is run: the missing experts
+// are read meanwhile, and moe_few of the same layer goes on from there.
         .equ MF_KMAX,   4096                    // dim at most
         .equ MF_EXP,    512                     // experts at most
         .equ MF_SLOTS,  MOE_SMALL * MOE_MAX_USED        // (token, choice): t MOE_MAX_USED + j
@@ -530,10 +534,16 @@ moe_ffn:
         .equ MF_KT,     80                      //   the kernels by variant
         .equ MF_KT2,    88                      //   the two-x kernels of gate/up, or 0
         .equ MF_KTN,    96                      //   matmulxn.s's for 1 to 4 x
+        .equ MF_ASK,    104                     //   1 + the layer that moe_few_ask did, or 0
         .equ MF_SZ,     112
+moe_few_ask:
+        mov     x3, #1
+        b       0f
 moe_few:
-        stp     x29, x30, [sp, #-96]!
+        mov     x3, #0
+0:      stp     x29, x30, [sp, #-112]!
         mov     x29, sp
+        str     x3, [sp, #96]
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -543,6 +553,18 @@ moe_few:
         mov     x20, x0                         // layer
         mov     x21, x1                         // router
         mov     x22, x2                         // n
+        ADR_L   x24, mf_st
+        ldr     x9, [x24, #MF_ASK]              // moe_few_ask's half is done?
+        str     xzr, [x24, #MF_ASK]
+        add     x10, x20, #1
+        cmp     x9, x10
+        b.ne    91f
+        ldr     x23, [x19, #CTX_MOE_TAB]
+        add     x23, x23, x20, lsl #5
+        ldr     x25, [x24, #MF_NU]
+        ldr     x27, [x24, #MF_N]
+        b       92f
+91:
         ADR_L   x9, g_mm_delta                  // the kinds of these kernels
         ldr     x9, [x9]
         cbz     x9, 90f
@@ -682,6 +704,15 @@ moe_few:
         mov     x2, x27
         bl      xs_need
         MPROF   10
+        ldr     x9, [sp, #96]
+        cbz     x9, 92f
+        ldr     x9, [x19, #CTX_MOE_TAB]         // (moe_few_ask: the rest later)
+        sub     x9, x23, x9
+        lsr     x9, x9, #5
+        add     x9, x9, #1
+        str     x9, [x24, #MF_ASK]
+        b       13f
+92:
         ldr     w1, [x23, #MOE_TAB_TGU]         // gate/up: (expert, chunk) items
         ldr     x0, [x19, #CTX_DIM]
         str     x0, [x24, #MF_K]
@@ -754,7 +785,7 @@ moe_few:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #112
         ret
 
 // void mf_acc_item(uint64 i x0): quarter i mod 4 of token t = i / 4's row of
