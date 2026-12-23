@@ -1530,7 +1530,11 @@ npu_init:
         // dim (npu_ple: the bytes of the block of its own)
         ADR_L   x9, npu_ple
         str     xzr, [x9]
-        bl      nx_bytes                // the experts' block (npux.s)
+        bl      nx_bytes                // the experts' block (npux.s); none when
+        ADR_L   x9, xs_st               // they come from disk (xstore.s): they stay
+        ldr     x9, [x9, #XS_NL]        // on the threads, there are no copies here
+        cmp     x9, #0                  // for npux.s to convert
+        csel    x0, x0, xzr, eq
         ADR_L   x9, npu_nx
         str     x0, [x9]
         ldr     x9, [x19, #CTX_Q4F]
