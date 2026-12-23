@@ -21,7 +21,7 @@
 DENSE=…/qwen4-r2.dense.asmbin XS0=…/qwen4-r2.xs0 XS1=…/qwen4-r2.xs1 PLE=…/таблица.gguf MTP=…/qwen4-q4ks-v3.mtp PQ=…/qwen4-q4ks-h160.apq3
 SIZES="3068554944 $DENSE …"             # размер и путь каждого файла
 TALK=8095                               # порт
-XSMEM=8770 KEEP=2695 CTX=4096 MEM=12100 # память под экспертов, закреплённые эксперты, длина разговора, предел памяти службы
+XSMEM=8670 KEEP=2695 CTX=4096 MEM=12000 # память под экспертов, закреплённые эксперты, длина разговора, предел памяти службы
 LOAD_RATE=200 LOAD_BYTES=8871261056     # МБ/с при загрузке и сколько байт она читает
 MMC=mmc0 CLOCK=150000000                # на какой частоте должен работать основной диск
 run_talk=(--mtp "$MTP" --mtp-spec --mtp-draft 3 --mtp-gate 0.65 --mtp-first 0.4 --head-pq "$PQ")

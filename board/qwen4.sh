@@ -15,11 +15,11 @@ MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 TALK_HOST=0.0.0.0 A76=4-7 A55=0-3 THR
 no() { echo "Не запущено: $*" >&2; exit 1; }
 unit() { systemctl "${SYSTEMD[@]}" "$@"; }
 runs() { unit is-active -q $UNIT; }
-health() { curl -s -m 3 "http://127.0.0.1:$TALK/health"; }
+health() { local h=$TALK_HOST; [ "$h" = 0.0.0.0 ] && h=127.0.0.1; curl -s -m 3 "http://$h:$TALK/health"; }
 avail() { awk '/^MemAvailable/ { print int($2 / 1024) }' $PROC/meminfo; }
 soc() { sort -n $SYS/class/thermal/thermal_zone*/temp 2>/dev/null | awk 'END { print int($1 / 1000) }'; }
 clock() { awk '/^clock:/ { print $2 }' "$SYS/kernel/debug/$MMC/ios" 2>/dev/null; }
-address() { echo "http://$(hostname -I 2>/dev/null | awk '{ print $1 }'):$TALK/"; }
+address() { local h=$TALK_HOST; [ "$h" = 0.0.0.0 ] && h=$(hostname -I 2>/dev/null | awk '{ print $1 }'); echo "http://$h:$TALK/"; }
 
 start() {
   runs && { echo "Модель уже работает: $(address)"; return; }
