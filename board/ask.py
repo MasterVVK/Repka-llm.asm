@@ -12,7 +12,10 @@ For a prompt on the NPU, whose fp16 gives other logits than the CPU: "cpu": true
 those of F, bit for bit) and "near": [F, d] (the KL divergence of its next token's distribution from F's is told, more
 than d nats are wrong).
 LOGITS: a file for --dump-logits, written anew by every prompt and removed at the end.
-Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine.
+ROOM and WAIT in the environment: WAIT s after the engine is ready at least ROOM MiB of memory have to be free (MemAvailable of
+the file MEMINFO), else nothing is asked.
+Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine,
+3 too little room.
 """
 import array, hashlib, json, math, os, struct, subprocess, sys, time
 
@@ -75,6 +78,12 @@ if CPUS != "all": os.sched_setaffinity(0, {min(os.sched_getaffinity(0) - cpus(CP
 magic, vocab, ctx, npu, _, threads = u32(6)
 if magic != READY: sys.exit("ask: no ready frame")
 say(f"ask: ready after {time.monotonic() - t0:.1f} s, context {ctx}, {threads} threads")
+if os.environ.get("ROOM"):
+    time.sleep(float(os.environ.get("WAIT") or 0))
+    free = next(int(l.split()[1]) // 1024 for l in open(os.environ.get("MEMINFO") or "/proc/meminfo") if l.startswith("MemAvailable:"))
+    say(f"ask: {free} MiB of memory are free {os.environ.get('WAIT') or 0} s later, {os.environ['ROOM']} have to be")
+    if free < int(os.environ["ROOM"]):
+        p.stdin.close(); say(f"ask: too little: nothing is asked; the engine ended with rc {p.wait()}"); sys.exit(3)
 wrong = 0
 for r in REF:
     want, strict = r["answer"], r.get("strict", r.get("prompt_path", "cpu") == "cpu")

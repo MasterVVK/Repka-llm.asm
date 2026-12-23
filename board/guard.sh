@@ -353,7 +353,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
       sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
       quit $CODE "$name ended before its end"
     fi
-    [ $((n % 4)) = 0 ] && echo "$EPOCHSECONDS $name $SOC $HOT $HOTZ $AVAIL" >> "$OUT/samples.txt"
+    [ $((n % 4)) = 0 ] && echo "$EPOCHSECONDS $name $SOC $HOT $HOTZ $(rd "$SYS/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq") $AVAIL" >> "$OUT/samples.txt"
     [ $((n % 60)) = 59 ] && say "$name: $((SECONDS - end + limit)) s; $(tail -n 1 "$OUT/$name.txt" | cut -c1-150)"
     n=$((n + 1))
     sleep 0.5

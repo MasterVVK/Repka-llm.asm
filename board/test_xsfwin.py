@@ -101,6 +101,19 @@ def in_memory(c):                               # no store of experts: the whole
     bad = c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
     return bad + (["experts were read from a file"] if "experts: read" in c.text() else [])
 @case
+def room(c):                                    # enough is free after each load, and one run may take more than the other
+    c.what.update(ROOM=12000, WAIT=1, mem_one=1900); c.start()
+    return c.finish(0, ["plain: PID [0-9]+, memory.max 2097152000", "one: PID [0-9]+, memory.max 1992294400", "ask: 12000 MiB of memory are free 1 s later, 12000 have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+@case
+def no_room_at_all(c):                          # not even started: it may take more than there is
+    c.what.update(ROOM=12000, WAIT=1, mem_plain=10465); c.start()
+    return c.finish(10, ["plain: TOO LITTLE MEMORY for it: 12000 MiB, it may take 10465 and 1536 have to stay", "one: ask: .* 2 of 2 as they", "every answer is that of", "too little memory for: plain\n"])
+@case
+def no_room(c):                                 # a run with too little is asked nothing, and the next one is started all the same
+    c.what.update(ROOM=12001, WAIT=1); c.start()
+    bad = c.finish(10, ["plain: TOO LITTLE MEMORY", "== one", "one: TOO LITTLE MEMORY", "the engine ended with rc 0", "too little memory for: plain one"])
+    return bad + (["something was asked"] if "ask: p6" in c.text() else [])
+@case
 def logits_kept(c):                             # one run's logits, for the next questions and the next run
     p6, more = dict(c.ref[0], from0=True, cpu=True), dict(name="more", prompt=c.ref[0]["prompt"] + [1286], answer=[0], strict=False, from0=True)
     c.ref = [dict(p6, keep="p6.f32"), {"as": "p6.f32", "near": ["p6.f32", 0], **p6}, dict(more, near=["p6.f32", 50])]

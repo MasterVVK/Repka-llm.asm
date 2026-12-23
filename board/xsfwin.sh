@@ -12,7 +12,8 @@
 #   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
-#   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
+#   MEM ANSWERS CTX   MiB a run may take (mem_NAME: this run); seconds for its answers; the context's tokens
+#   ROOM WAIT         a run is asked nothing unless so many MiB are free WAIT s after its load: the others are run, exit 10
 #   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh);
 #   AWAKE_FROM        only from this run on
 #   FRESH             "RUN ...": before these runs the table's rows leave the page cache: every question is a new one again
@@ -40,7 +41,7 @@
 # ends the run: every read gets an error after 10 s at most. The directory goes away with the window, however it ends.
 # Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
 # 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 9 the engine still runs (NPU), 10 too little memory
-# for the next run, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# for a run (free_NAME, ROOM), 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 cd "$HERE" || exit 2
@@ -50,6 +51,7 @@ MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0 AWAKE_FROM= FRESH=
 WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800 NPU= GENTLE=60
+ROOM= WAIT=20
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -85,7 +87,7 @@ while [ $# -ge 2 ]; do
   shift 2
 done
 say "the files have the sizes of window.conf"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 DROPPED="is not needed any more"
 [ -n "$COPY" ] && own $COPY
@@ -125,7 +127,8 @@ print(f"{was:.1f} MB of it were in memory, {there():.1f} MB are now")' "$1" 2>&1
 ALSO=also
 
 [ -n "$TALK" ] && ANSWERS=$((TALK_FOR + 15))
-LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0 BEFORE=
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0 BEFORE= FULL=
+[ -n "$ROOM" ] && LIMIT=$((LIMIT + WAIT))
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
   ask=ask_$r; ask=${!ask:-$ASK}
@@ -146,11 +149,15 @@ for r in "${RUNS[@]}"; do
     run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
-    run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$ENGINE" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
+    run=(env ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$ENGINE" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
   fi
-  began=$SECONDS
+  began=$SECONDS mem=mem_$r
+  if [ -n "$ROOM" ]; then
+    avail; [ "$AVAIL" -lt $((FLOOR + ${!mem:-$MEM})) ] && { say "$r: TOO LITTLE MEMORY for it: $AVAIL MiB, it may take ${!mem:-$MEM} and $FLOOR have to stay"; FULL+=" $r"; continue; }
+  fi
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
-  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
+  step "$r" $LIMIT "${!mem:-$MEM}" 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
+  if [ -n "$ROOM" ] && [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 3" ]; then say "$r: TOO LITTLE MEMORY for it: it was asked nothing"; FULL+=" $r"; continue; fi
   [[ $(tail -n 1 "$OUT/$r.txt") =~ ^rc\ $DONE$ ]] && { [ -z "$TALK" ] || [ $((SECONDS - began)) -ge "$TALK_FOR" ]; } || WRONG+=" $r"
   worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
@@ -163,3 +170,4 @@ say "-- what came out"
 for r in "${RUNS[@]}"; do [ -e "$OUT/$r.txt" ] && grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
 [ -z "$WRONG" ] || quit 1 "not as they have to be:$WRONG"
 say "every answer is that of the board with 32 GB"
+[ -z "$FULL" ] || quit 10 "too little memory for:$FULL"

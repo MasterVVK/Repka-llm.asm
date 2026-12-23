@@ -30,7 +30,7 @@ say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3 ssh fusermount3
 as_listed netwin.sh guard.sh netprobe.py window.conf $NETFILES
 [ -n "$NET" ] || quit 2 "window.conf has no NET"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 ssh_way
 source_start

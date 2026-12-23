@@ -61,7 +61,7 @@ VERIFY_MAX=${VERIFY_MAX:-$((MB * 13 / 10 / v + 40))}
 WINDOW=${WINDOW:-$((COPY_MAX + VERIFY_MAX + 60))}
 say "$FROM > $TO: $SIZE bytes; $b free on $MNT1, $((b - SIZE)) after it; at most $COPY_MAX s to write, $VERIFY_MAX s to read back; errors of the disk it may live with: $SPARE"
 worn_says "at the start"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp "${A55##*,}" $$ > /dev/null 2>&1    # this script's own work on the last A55
 
 own "$TO"                                # from here on the copy is this window's

@@ -60,7 +60,7 @@ after=$((b + was - ta - xa))
 [ $((b - ta)) -ge $((LEAVE / 2)) ] && [ "$after" -ge "$LEAVE" ] ||
   quit 2 "$b bytes free on $MNT1, $after would be after it, $LEAVE have to stay: not started"
 say "of the table $ta bytes, of the experts $xa; $b bytes free on $MNT1 now, about $after after it"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp "${A55##*,}" $$ > /dev/null 2>&1    # this script's own work on the last A55
 
 own "$TABLE_TEST" "$TABLE_TEST.part" "$XS0_TEST" "$XS0_TEST.part"       # from here on they are this window's

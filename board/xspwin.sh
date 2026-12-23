@@ -98,7 +98,7 @@ VERIFY_MAX=${VERIFY_MAX:-$((MB * 13 / 10 / v + 40))}
 WINDOW=${WINDOW:-$((PACK_MAX + VERIFY_MAX + 60))}
 say "$MNT: $DEV, $b bytes free, the files take $SIZE; at most $PACK_MAX s to write, $VERIFY_MAX s to read back"
 source_start
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp "${A55##*,}" $$ > /dev/null 2>&1    # this script's own work on the last A55
 
 # --- the steps -------------------------------------------------------------------
