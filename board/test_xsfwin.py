@@ -7,7 +7,7 @@ this host with sensors of its own.
       PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py); RECIPE.xsr, .xs0:
       MODEL's recipe and its first store; PLE.sums: netsums.py's of "table=PLE:4096"
 """
-import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, zlib
+import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, urllib.request, zlib
 from fakeboard import Board, Window, run_all
 
 WORK, QEMU, ENGINE, PLE, PREFIX, REF, MODEL, RECIPE, SUMS = (os.path.abspath(p) for p in sys.argv[1:10])
@@ -94,6 +94,22 @@ def other_token(c): c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["
 def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(1, ["again: all 2 tokens as they have to be, OTHER LOGITS", "not as they have to be: plain"])
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
+@case
+def talk(c):                                    # a page and the model behind it, for 25 s
+    port = 8300 + os.getpid() % 500
+    for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
+    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.what.update(TALK=port, TALK_FOR=25, RUNS="(plain)"); c.conf.pop("ANSWERS"); got = []
+    def say():
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(60):
+            try: got.append(urllib.request.urlopen(url + "/", timeout=2).read()); break
+            except OSError: time.sleep(0.5)
+        r = urllib.request.Request(url + "/v1/chat/completions", json.dumps(dict(messages=[dict(role="user", content="secret words")], max_tokens=3)).encode(), {"Content-Type": "application/json"})
+        got.append(json.load(urllib.request.urlopen(r, timeout=40))["usage"]["completion_tokens"])
+    c.during(say, 1, "plain")
+    bad = c.finish(0, ["plain: PID", "the time to talk is over: 1 answers"])
+    return bad + ([] if len(got) == 2 and b"<title>" in got[0] and got[1] == 3 else [f"not answered: {got[1:]}"]) + (["its words are in the log"] if "secret" in c.text() else [])
 @case
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case

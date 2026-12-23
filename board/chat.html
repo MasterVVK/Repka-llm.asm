@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4 на Repka Pi 5</title>
+<style>
+:root { color-scheme: light dark; --bg: #faf9f6; --fg: #21201d; --dim: #746f66; --line: #dfdad1; --mine: #eeeae2; --code: #f1eee7; --act: #2f6b4f; --on-act: #fff; --bad: #a3341f }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #191816; --fg: #ece8e0; --dim: #9c958a; --line: #37342f; --mine: #2a2824; --code: #24221f; --act: #7fc3a0; --on-act: #14211b; --bad: #f0907a }
+}
+* { box-sizing: border-box }
+html, body { height: 100% }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, "Noto Sans", sans-serif; display: flex; flex-direction: column; height: 100dvh }
+header, footer { flex: none; padding: 12px max(16px, calc(50% - 380px)) }
+header { border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline }
+h1 { font-size: 17px; margin: 0; font-weight: 650 }
+#state { color: var(--dim); font-size: 14px; flex: 1 }
+main { flex: 1; overflow-y: auto; padding: 20px max(16px, calc(50% - 380px)) }
+.turn { margin: 0 0 22px; overflow-wrap: anywhere }
+.user { background: var(--mine); padding: 10px 14px; border-radius: 10px; white-space: pre-wrap; margin-left: clamp(0px, 12%, 90px) }
+.turn > :first-child { margin-top: 0 }
+.turn p, .turn ul, .turn ol, .turn pre { margin: 0 0 10px }
+.turn h2 { font-size: 17px; margin: 18px 0 8px }
+pre { background: var(--code); padding: 10px 12px; border-radius: 8px; overflow-x: auto; font: 14px/1.5 ui-monospace, "DejaVu Sans Mono", monospace }
+code { font: .92em ui-monospace, "DejaVu Sans Mono", monospace; background: var(--code); border-radius: 4px; padding: 1px 4px }
+pre code { font: inherit; padding: 0; background: none }
+details { color: var(--dim); font-size: 14px; margin: 0 0 10px; white-space: pre-wrap }
+summary { cursor: pointer }
+.told { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums }
+.bad { color: var(--bad) }
+#hello { color: var(--dim); max-width: 60ch }
+form { display: flex; gap: 10px; align-items: flex-end }
+textarea { flex: 1; min-width: 0; resize: none; max-height: 40vh; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--dim); border-radius: 10px }
+button { font: inherit; border: 1px solid var(--act); border-radius: 10px; padding: 10px 16px; background: var(--act); color: var(--on-act); cursor: pointer }
+button.quiet { background: none; border: 0; color: var(--act); padding: 0 }
+:focus-visible { outline: 2px solid var(--act); outline-offset: 2px }
+footer label { color: var(--dim); font-size: 14px; display: inline-flex; gap: 6px; align-items: center; margin-top: 8px }
+</style>
+</head>
+<body>
+<header><h1>Qwen4 на Repka Pi 5</h1><span id="state" role="status"></span><button type="button" class="quiet" id="anew">Новый разговор</button></header>
+<main id="log"><p id="hello">Модель Qwen4-35B-A3B работает прямо на плате. Она отвечает по одному вопросу за раз и помнит этот разговор, пока вы не начнёте новый.</p></main>
+<footer>
+<form id="form"><textarea id="text" rows="1" placeholder="Ваш вопрос" aria-label="Ваш вопрос" autofocus></textarea><button id="go">Спросить</button></form>
+<label><input type="checkbox" id="think"> Сначала рассуждать (дольше)</label>
+</footer>
+<script>
+const $ = id => document.getElementById(id), log = $("log"), state = $("state")
+let said = [], busy = null
+
+const plain = s => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c])
+const inline = s => plain(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+function render(text) {                         // the little of Markdown that answers use
+  let out = "", list = "", para = []
+  const flush = () => { if (para.length) out += "<p>" + para.map(inline).join("<br>") + "</p>"; para = [] }
+  const close = () => { if (list) out += `</${list}>`; list = "" }
+  text.split(/^```/m).forEach((part, i) => {
+    if (i % 2) { flush(); close(); out += "<pre><code>" + plain(part.replace(/^[^\n]*\n?/, "").replace(/\n$/, "")) + "</code></pre>"; return }
+    for (const line of part.split("\n")) {
+      const head = line.match(/^#{1,6}\s+(.*)/), item = line.match(/^\s*(?:([-*•])|\d+[.)])\s+(.*)/)
+      if (head) { flush(); close(); out += "<h2>" + inline(head[1]) + "</h2>" }
+      else if (item) {
+        flush()
+        const kind = item[1] ? "ul" : "ol"
+        if (list !== kind) { close(); out += kind === "ol" ? `<ol start="${parseInt(line)}">` : "<ul>"; list = kind }
+        out += "<li>" + inline(item[2]) + "</li>"
+      } else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line) || !line.trim()) { flush(); if (line.trim()) close() }
+      else { close(); para.push(line) }
+    }
+    flush(); close()
+  })
+  return out
+}
+
+function turn(cls) { $("hello")?.remove(); const d = document.createElement("div"); d.className = "turn " + cls; log.append(d); return d }
+const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 60
+const num = (x, n) => x.toLocaleString("ru-RU", { minimumFractionDigits: n, maximumFractionDigits: n })
+
+async function ask(text) {
+  said.push({ role: "user", content: text })
+  turn("user").textContent = text
+  const box = turn("answer"), told = document.createElement("div")
+  let answer = "", why = "", last = null, first = 0, tokens = 0, bad = "", drawn = 0
+  const t0 = performance.now()
+  const draw = end => {
+    if (!end && performance.now() - drawn < 80) return
+    drawn = performance.now()
+    const stay = atEnd(), open = box.querySelector("details")?.open
+    box.innerHTML = (why ? `<details${open ? " open" : ""}><summary>Рассуждение</summary>${plain(why)}</details>` : "") + render(answer)
+    box.append(told)
+    if (stay) log.scrollTop = log.scrollHeight
+  }
+  const clock = setInterval(() => { if (!first) state.textContent = `Читает вопрос, ${num((performance.now() - t0) / 1000, 0)} с` }, 500)
+  state.textContent = "Читает вопрос"; log.scrollTop = log.scrollHeight
+  busy = new AbortController(); $("go").textContent = "Остановить"
+  try {
+    const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, signal: busy.signal,
+      body: JSON.stringify({ messages: said, stream: true, think: $("think").checked }) })
+    if (!r.ok) {
+      const e = (await r.json()).error
+      throw new Error(e.code === "context_length_exceeded" ? "Разговор стал длиннее, чем помещается в память модели. Начните новый." : e.message)
+    }
+    const rd = r.body.pipeThrough(new TextDecoderStream()).getReader()
+    let rest = ""
+    for (;;) {
+      const { value, done } = await rd.read()
+      if (done) break
+      const lines = (rest + value).split("\n"); rest = lines.pop()
+      for (const l of lines) {
+        if (!l.startsWith("data: {")) continue
+        const m = JSON.parse(l.slice(6)), d = m.choices[0].delta
+        if (d.reasoning_content || d.content) { first ||= performance.now(); tokens++ }
+        why += d.reasoning_content || ""; answer += d.content || ""
+        if (m.timings) last = m.timings
+      }
+      if (first) state.textContent = answer || !why ? "Отвечает" : "Рассуждает"
+      draw(false)
+    }
+    if (!last) bad = "Ответ оборвался: модель на плате остановлена."
+  } catch (e) {
+    bad = e.name === "AbortError" ? "Остановлено." : e instanceof TypeError ? "Плата не отвечает: модель остановлена или нет сети." : e.message
+  }
+  clearInterval(clock); busy = null; state.textContent = ""; $("go").textContent = "Спросить"
+  draw(true)
+  told.className = "told" + (bad && bad !== "Остановлено." ? " bad" : "")
+  told.textContent = [bad, last && `Вопрос прочитан за ${num(last.prompt_ms / 1000, 1)} с`,
+    last?.predicted_per_second && `ответ ${last.predicted_n} токенов, ${num(last.predicted_per_second, 1)} в секунду`].filter(Boolean).join(", ")
+  if (answer) said.push({ role: "assistant", content: answer }); else said.pop()
+  if (log.scrollHeight - log.scrollTop - log.clientHeight < 120) log.scrollTop = log.scrollHeight
+}
+
+const grow = () => { const t = $("text"); t.style.height = "auto"; t.style.height = t.scrollHeight + 2 + "px" }
+$("text").addEventListener("input", grow)
+$("text").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) $("form").requestSubmit() } })
+$("form").addEventListener("submit", e => {
+  e.preventDefault()
+  if (busy) return busy.abort()
+  const text = $("text").value.trim()
+  if (text) { $("text").value = ""; grow(); ask(text) }
+})
+$("anew").addEventListener("click", () => { busy?.abort(); said = []; log.replaceChildren(); $("text").focus() })
+</script>
+</body>
+</html>
