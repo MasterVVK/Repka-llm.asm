@@ -18,6 +18,8 @@
 #   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
 #   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
 #   FIRST_WRONG       1: a run with a wrong answer is the last one
+#   TALK TALK_HOST    a port and an address: nothing is asked here, the run is chat.py, a page to talk to the model, and
+#   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
@@ -40,7 +42,7 @@ A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0
-WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -54,7 +56,8 @@ traps
 
 say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
-as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}" $NETFILES
+if [ -n "$TALK" ]; then ASKING="chat.py chat.html serve.py"; else ASKING="ask.py $ASK"; fi
+as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
 mmc_at_start
@@ -100,18 +103,26 @@ emmc() { # with every look at the kernel's log: how fast the eMMC is read; what 
 also() { emmc; [ -n "$WHY" ] || net_look; [ -n "$WHY" ] || source_look; }
 ALSO=also
 
-LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG=
+[ -n "$TALK" ] && ANSWERS=$((TALK_FOR + 15))
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
+  opts=(--xs "$XS0" --xs2 "$XS1" -t $THREADS --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}")
+  if [ -n "$TALK" ]; then
+    DONE=124                            # timeout's, when the time is over
+    run=(timeout -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
+      --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
+  else
+    run=(python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --ple "$PLE" -c $CTX "${opts[@]}")
+  fi
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
-  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - \
-    python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --xs "$XS0" --xs2 "$XS1" --ple "$PLE" -t $THREADS -c $CTX \
-    --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
-  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
+  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
+  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc $DONE" ] || WRONG+=" $r"
   worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"
   PEAK=0
+  [ -n "$TALK" ] && [ -z "$WRONG" ] && quit 0 "the time to talk is over: $(grep -c '"POST /v1/.* 200 ' "$OUT/$r.txt") answers"
   [ -n "$WRONG" ] && [ "$FIRST_WRONG" = 1 ] && { say "a wrong answer: nothing more is run"; break; }
 done
 say "-- what came out"
