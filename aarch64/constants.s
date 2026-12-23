@@ -475,8 +475,12 @@
         .equ XS_TOLD,   280             // u64 bytes read that a report has counted
         .equ XS_KEEP,   288             // the most popular experts that stay in memory
         .equ XS_LIM,    296             // a prompt: the keys up to its layer's last one, 0: no prompt
+        .equ XS_NFLY,   304             // the pins that xs_unpin left: guesses still being read
         .equ XS_WAITED, 320             // ticks the threads waited (a line of its own)
-        .equ XS_STSZ,   384
+        .equ XS_EL,     384             // xs_early: the layer it reads for, 0: none,
+        .equ XS_ET,     392             // the prompt's tokens whose experts it has looked
+        .equ XS_EN,     400             // at, the experts read (xs_eord)
+        .equ XS_STSZ,   448
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym
@@ -619,6 +623,16 @@
         EXP_STEP \a, \am, \ak, \aki, \ap, \aq, \s
         EXP_STEP \b, \bm, \bk, \bki, \bp, \bq, \s
         .endr
+        .endm
+
+        .macro  SIGMOID x, out          // out = sigmoid(x) (v1-v6, EXP_CONSTS in v20-v31)
+        fabs    v1.4s, \x\().4s
+        fneg    v1.4s, v1.4s
+        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|x|)
+        cmlt    \out\().4s, \x\().4s, #0
+        bsl     \out\().16b, v1.16b, v30.16b    // x < 0 ? e : 1
+        fadd    v1.4s, v1.4s, v30.4s
+        fdiv    \out\().4s, \out\().4s, v1.4s
         .endm
 
 // aq_st (attnpass.s): the attention of a pass of --mtp-spec

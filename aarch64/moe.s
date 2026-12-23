@@ -24,7 +24,8 @@
         .text
         .global moe_validate, moe_repack_layer, moe_ffn, moe_layer_batch
         .global moe_dot, moe_dot4, moe_dot4_bf16, moe_axpy, moe_repack, moe_rowbytes
-        .global moe_own_item, mo_st, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_own_item, mo_st, mo_open, moe_dot4_a16, moe_nsel_item, mr_npu, mr_router
+        .global moe_rrest_item, moe_few_ask
 
 // uint32 moe_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the expert fields of an .asmbin v5 into g_ctx (CTX_IS_MOE = 1), each
@@ -512,6 +513,10 @@ moe_ffn:
 // the layer's experts are not those of these kernels (repacked Q4_K or
 // IQ4_XS gate/up, Q5_K down) or the sizes exceed the buffers; the caller
 // then runs moe_ffn per token.
+//
+// int moe_few_ask(as moe_few's): moe_few up to the union and xs_need, for
+// xs_early (xstore.s), before the shared expert is run: the missing experts
+// are read meanwhile, and moe_few of the same layer goes on from there.
         .equ MF_KMAX,   4096                    // dim at most
         .equ MF_EXP,    512                     // experts at most
         .equ MF_SLOTS,  MOE_SMALL * MOE_MAX_USED        // (token, choice): t MOE_MAX_USED + j
@@ -529,10 +534,16 @@ moe_ffn:
         .equ MF_KT,     80                      //   the kernels by variant
         .equ MF_KT2,    88                      //   the two-x kernels of gate/up, or 0
         .equ MF_KTN,    96                      //   matmulxn.s's for 1 to 4 x
+        .equ MF_ASK,    104                     //   1 + the layer that moe_few_ask did, or 0
         .equ MF_SZ,     112
+moe_few_ask:
+        mov     x3, #1
+        b       0f
 moe_few:
-        stp     x29, x30, [sp, #-96]!
+        mov     x3, #0
+0:      stp     x29, x30, [sp, #-112]!
         mov     x29, sp
+        str     x3, [sp, #96]
         stp     x19, x20, [sp, #16]
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
@@ -542,6 +553,19 @@ moe_few:
         mov     x20, x0                         // layer
         mov     x21, x1                         // router
         mov     x22, x2                         // n
+        ADR_L   x24, mf_st
+        ldr     x9, [x24, #MF_ASK]              // moe_few_ask's half is done?
+        str     xzr, [x24, #MF_ASK]
+        add     x10, x20, #1
+        cmp     x9, x10
+        ccmp    x3, #0, #0, eq                  // (never for another ask)
+        b.ne    91f
+        ldr     x23, [x19, #CTX_MOE_TAB]
+        add     x23, x23, x20, lsl #5
+        ldr     x25, [x24, #MF_NU]
+        ldr     x27, [x24, #MF_N]
+        b       92f
+91:
         ADR_L   x9, g_mm_delta                  // the kinds of these kernels
         ldr     x9, [x9]
         cbz     x9, 90f
@@ -681,6 +705,15 @@ moe_few:
         mov     x2, x27
         bl      xs_need
         MPROF   10
+        ldr     x9, [sp, #96]
+        cbz     x9, 92f
+        ldr     x9, [x19, #CTX_MOE_TAB]         // (moe_few_ask: the rest later)
+        sub     x9, x23, x9
+        lsr     x9, x9, #5
+        add     x9, x9, #1
+        str     x9, [x24, #MF_ASK]
+        b       13f
+92:
         ldr     w1, [x23, #MOE_TAB_TGU]         // gate/up: (expert, chunk) items
         ldr     x0, [x19, #CTX_DIM]
         str     x0, [x24, #MF_K]
@@ -753,7 +786,7 @@ moe_few:
         ldp     x23, x24, [sp, #48]
         ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
-        ldp     x29, x30, [sp], #96
+        ldp     x29, x30, [sp], #112
         ret
 
 // void mf_acc_item(uint64 i x0): quarter i mod 4 of token t = i / 4's row of
@@ -1252,8 +1285,9 @@ iq4xs_x_kernels:
 // logits may come from the GPU too (q35_prefill posts a job per pass): when
 // gpux_rwait says they are there for every token, moe_rsel_item makes the
 // choices and weights from them, the same as moe_router_item's. A pass on the
-// NPU makes them itself (moe_nsel_item): mr_npu says for how many tokens from
-// the prompt's first one.
+// NPU makes them itself (moe_nsel_item), with the experts on disk xs_early
+// (xstore.s) after each pass: mr_npu says for how many tokens from the prompt's
+// first one.
 // In a prompt whose passes run on the NPU (nx_go) nx_select gives it the
 // experts with the most tokens (npux.s), and nx_run runs both.
 // buf_mgrp: start [experts + 1], cursors [experts], the list (u32 t << 4 | j)
@@ -1349,6 +1383,14 @@ moe_layer_batch:
 101:    mov     x0, x20
         bl      mo_open
         str     x0, [sp, #ML_WHOLE]
+        ADR_L   x9, nx_go                       // (for nx_select below; the GPU
+        ldr     x9, [x9]                        // reads the f32 rows)
+        ADR_L   x10, gx_on
+        ldr     x10, [x10]
+        cmp     x10, #0
+        csel    x9, x9, xzr, eq
+        ADR_L   x10, nx_hf
+        str     x9, [x10]
         ADR_L   x0, moe_q8_item                 // each token's row quantized once
         mov     x1, x21
         bl      tp_for
@@ -1446,16 +1488,18 @@ moe_layer_batch:
 18:     cbz     x10, .Lml_own
         ldr     x9, [sp, #ML_GX]                // (unless the GPU has some)
         cbnz    x9, .Lml_own
-        ldr     x9, [sp, #ML_ENTRY]
-        ldr     w2, [x9, #MOE_TAB_TGU]
-        ldr     w3, [x9, #MOE_TAB_TDOWN]
-        sub     w2, w2, #2
-        sub     w3, w3, #2
-        orr     x2, x2, x3, lsl #32
         mov     x0, x22
         mov     x1, x25
+        mov     x2, x20
         bl      nx_select
         cbz     x0, .Lml_own
+        ADR_L   x9, nx_hf                       // its inputs in fp16, if they are
+        ldr     x9, [x9]                        // not yet
+        cbnz    x9, 13f
+        ADR_L   x0, nx_half_item
+        mov     x1, x21
+        bl      tp_for
+13:
         mov     x0, x22                         // the others' groups
         mov     x1, x25
         ADR_L   x2, nx_sel
@@ -2193,7 +2237,8 @@ moe_items:
 
 // void moe_q8_item(uint64 t x0): token t's row of buf_mbxb quantized into
 // its row of buf_mq8 (int8, scales, Q4_K sums: the bytes quantize_x_slot
-// writes), once a layer for all its experts (moe_slots)
+// writes), once a layer for all its experts (moe_slots); for experts on the
+// NPU (nx_hf, npux.s) then the row itself in fp16, in its first half
 moe_q8_item:
         ADR_L   x9, g_ctx
         ldr     x1, [x9, #CTX_DIM]
@@ -2206,7 +2251,15 @@ moe_q8_item:
         add     x3, x2, x1                      // its scales
         add     x5, x3, x1, lsr #3              // its sums
         mov     x0, x10
-        b       quantize_core
+        ADR_L   x9, nx_hf
+        ldr     x9, [x9]
+        cbz     x9, quantize_core
+        stp     x29, x30, [sp, #-32]!
+        stp     x0, x1, [sp, #16]
+        bl      quantize_core
+        ldp     x0, x1, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        b       nx_half
 
 // void moe_slots(void): the q8b slots of moe_layer_batch's group (mlb: its
 // pairs, their count) from buf_mq8: slot i the quantized row of pair i's

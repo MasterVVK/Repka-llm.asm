@@ -64,7 +64,7 @@ src=$(findmnt -n -o SOURCE,FSTYPE --mountpoint "$MNT") || src="nothing"
 (cd "$M" && md5sum -c --quiet "$HERE/model.md5") >> "$LOG" 2>&1 || quit 2 "$M: not the files of model.md5: not started"
 say "$M: the files of model.md5"
 if [ ! -e "$PLE" ]; then MADE=1; truncate -s 11520258240 "$PLE" || quit 2 "$PLE cannot be made"; fi
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 
 WRONG=0

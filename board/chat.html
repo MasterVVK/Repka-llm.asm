@@ -77,8 +77,25 @@ function turn(cls) { $("hello")?.remove(); const d = document.createElement("div
 const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 60
 const num = (x, n) => x.toLocaleString("ru-RU", { minimumFractionDigits: n, maximumFractionDigits: n })
 
+let reading = false, readUp = null              // the board reads a question while it is being typed, word by word
+async function readAhead() {
+  const text = $("text").value.trimStart(), words = text.slice(0, text.lastIndexOf(" ") + 1)
+  if (busy || reading || !text || words === readUp) return
+  reading = true
+  try {
+    const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: [...said, { role: "user", content: text }], typing: true, think: $("think").checked }) })
+    const told = r.ok ? await r.json() : {}
+    readUp = told.more || told.busy ? null : words
+    if (told.busy) await new Promise(done => setTimeout(done, 1000))
+  } catch { readUp = words }
+  reading = false
+  readAhead()                                    // what was typed meanwhile
+}
+
 async function ask(text) {
-  said.push({ role: "user", content: text })
+  const talk = said                              // ("Новый разговор" may begin another one before the answer ends)
+  talk.push({ role: "user", content: text })
   turn("user").textContent = text
   const box = turn("answer"), told = document.createElement("div")
   let answer = "", why = "", last = null, first = 0, tokens = 0, bad = "", drawn = 0
@@ -96,7 +113,7 @@ async function ask(text) {
   busy = new AbortController(); $("go").textContent = "Остановить"
   try {
     const r = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, signal: busy.signal,
-      body: JSON.stringify({ messages: said, stream: true, think: $("think").checked }) })
+      body: JSON.stringify({ messages: talk, stream: true, think: $("think").checked }) })
     if (!r.ok) {
       const e = (await r.json()).error
       throw new Error(e.code === "context_length_exceeded" ? "Разговор стал длиннее, чем помещается в память модели. Начните новый." : e.message)
@@ -126,12 +143,13 @@ async function ask(text) {
   told.className = "told" + (bad && bad !== "Остановлено." ? " bad" : "")
   told.textContent = [bad, last && `Вопрос прочитан за ${num(last.prompt_ms / 1000, 1)} с`,
     last?.predicted_per_second && `ответ ${last.predicted_n} токенов, ${num(last.predicted_per_second, 1)} в секунду`].filter(Boolean).join(", ")
-  if (answer) said.push({ role: "assistant", content: answer }); else said.pop()
+  if (answer) talk.push({ role: "assistant", content: answer }); else talk.pop()
+  readUp = null; readAhead()
   if (log.scrollHeight - log.scrollTop - log.clientHeight < 120) log.scrollTop = log.scrollHeight
 }
 
 const grow = () => { const t = $("text"); t.style.height = "auto"; t.style.height = t.scrollHeight + 2 + "px" }
-$("text").addEventListener("input", grow)
+$("text").addEventListener("input", () => { grow(); readAhead() })
 $("text").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) $("form").requestSubmit() } })
 $("form").addEventListener("submit", e => {
   e.preventDefault()
@@ -139,7 +157,8 @@ $("form").addEventListener("submit", e => {
   const text = $("text").value.trim()
   if (text) { $("text").value = ""; grow(); ask(text) }
 })
-$("anew").addEventListener("click", () => { busy?.abort(); said = []; log.replaceChildren(); $("text").focus() })
+$("think").addEventListener("change", () => { readUp = null; readAhead() })
+$("anew").addEventListener("click", () => { busy?.abort(); said = []; readUp = null; log.replaceChildren(); $("text").focus() })
 </script>
 </body>
 </html>

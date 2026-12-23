@@ -6,16 +6,26 @@ REF.json: a list of {"name", "prompt": [ids], "answer": [ids]}, and may have "lo
 many as the answer has), "strict": false (a reference from another way of computing: what differs is only told),
 "from0": true (the prompt runs from position 0, as the reference's did, though an earlier one may begin alike) and
 "stop": true (when its answer is wrong nothing more is asked) and
-"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer).
+"mark": k (the speed over the first k tokens is told too, to be compared with a shorter answer),
+"wait": s (so many seconds without a question before this one, as when a person reads and writes) and
+"parts": [k, ...] (its first k tokens are read before it is asked, then those up to the next k: as while it is being typed).
+For a prompt on the NPU, whose fp16 gives other logits than the CPU: "cpu": true (this one on the CPU in spite of --npu),
+"keep": F (its logits stay in the file F beside LOGITS, for this run and the next ones), "as": F (its logits have to be
+those of F, bit for bit) and "near": [F, d] (the KL divergence of its next token's distribution from F's is told, more
+than d nats are wrong).
 LOGITS: a file for --dump-logits, written anew by every prompt and removed at the end.
-Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine.
+ROOM and WAIT in the environment: WAIT s after the engine is ready at least ROOM MiB of memory have to be free (MemAvailable of
+the file MEMINFO), else nothing is asked.
+Prints a line for every prompt and the text of its answer. Exit: 0 all as in REF.json, 1 something else came, 2 no engine,
+3 too little room.
 """
-import hashlib, json, os, struct, subprocess, sys, time
+import array, hashlib, json, math, os, struct, subprocess, sys, time
 
 if len(sys.argv) < 5: sys.exit(__doc__)
 REF, LOGITS, CPUS, ENGINE = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4:]
 READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
-AS_IDS, FROM0 = 1 << 16, 1 << 14                # flags of a request: its text is token IDs, u32 each; from position 0
+AS_IDS, FROM0, ON_CPU = 1 << 16, 1 << 14, 1 << 12       # flags of a request: its text is token IDs, u32 each; from position 0
+PART = 1 << 18                                          # the start of a question that is still being typed
 
 
 def say(*a): print(*a, flush=True)
@@ -31,6 +41,20 @@ def read(n):
 
 
 def u32(n): return struct.unpack(f"<{n}I", read(4 * n))
+
+
+def beside(f): return os.path.join(os.path.dirname(LOGITS), f)
+
+
+def logp(f):
+    v = array.array("f", open(f, "rb").read()); top = max(v)
+    s = math.log(sum(math.exp(x - top) for x in v)) + top
+    return [x - s for x in v]
+
+
+def kl(p, q):                                   # -> of q from p, and whether both have the same most likely token
+    p, q = logp(p), logp(q)
+    return sum(math.exp(a) * (a - b) for a, b in zip(p, q)), p.index(max(p)) == q.index(max(q))
 
 
 def ask(ids, n, flags):
@@ -57,22 +81,44 @@ if CPUS != "all": os.sched_setaffinity(0, {min(os.sched_getaffinity(0) - cpus(CP
 magic, vocab, ctx, npu, _, threads = u32(6)
 if magic != READY: sys.exit("ask: no ready frame")
 say(f"ask: ready after {time.monotonic() - t0:.1f} s, context {ctx}, {threads} threads")
+if os.environ.get("ROOM"):
+    time.sleep(float(os.environ.get("WAIT") or 0))
+    free = next(int(l.split()[1]) // 1024 for l in open(os.environ.get("MEMINFO") or "/proc/meminfo") if l.startswith("MemAvailable:"))
+    say(f"ask: {free} MiB of memory are free {os.environ.get('WAIT') or 0} s later, {os.environ['ROOM']} have to be")
+    if free < int(os.environ["ROOM"]):
+        p.stdin.close(); say(f"ask: too little: nothing is asked; the engine ended with rc {p.wait()}"); sys.exit(3)
 wrong = 0
 for r in REF:
     want, strict = r["answer"], r.get("strict", r.get("prompt_path", "cpu") == "cpu")
     want = want[:r.get("n", len(want))]
     if os.path.exists(LOGITS): os.remove(LOGITS)
-    got, text, at, end = ask(r["prompt"], len(want), FROM0 if r.get("from0") else 0)
+    time.sleep(r.get("wait", 0))
+    how, before = (FROM0 if r.get("from0") else 0) | (ON_CPU if r.get("cpu") else 0), 0.0
+    for k in r.get("parts", []):
+        got, text, at, end = ask(r["prompt"][:k], 1, how | PART)
+        if got is None: break
+        how &= ~FROM0; before += end["prompt_s"]
+        if os.path.exists(LOGITS): os.remove(LOGITS)
+    got, text, at, end = ask(r["prompt"], len(want), how)
     if got is None: say(f"ask: {r['name']}: the engine refuses it, error {text}"); wrong += 1; continue
     # the stop token may be counted in the reference and is not sent by --serve
     same = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
     full = same == len(got) and (same == len(want) or (end["stop"] == 0 and same == len(want) - 1))
     md5 = hashlib.md5(open(LOGITS, "rb").read()).hexdigest() if os.path.exists(LOGITS) else "none"
     lg = "" if "logits_md5" not in r else ", logits as they have to be" if md5 == r["logits_md5"] else f", OTHER LOGITS {md5}"
-    if strict and (not full or "OTHER" in lg): wrong += 1
+    off = strict and (not full or "OTHER" in lg)
+    if "as" in r:
+        same_bits = md5 != "none" and md5 == hashlib.md5(open(beside(r["as"]), "rb").read()).hexdigest()
+        lg += f", the logits of {r['as']}" if same_bits else f", NOT THE LOGITS OF {r['as']}"; off |= not same_bits
+    if "near" in r:
+        d, top = kl(beside(r["near"][0]), LOGITS); far = not d <= r["near"][1]
+        lg += f", {'TOO FAR: ' if far else ''}KL {d:.2g} from {r['near'][0]}, {'the same' if top else 'another'} token first"; off |= far
+    if "keep" in r: os.replace(LOGITS, beside(r["keep"]))
+    wrong += off
     gaps = sorted(b - a for a, b in zip(at, at[1:]))
     s = f"all {len(got)} tokens as they have to be" if full else f"{'OTHER TOKENS' if strict else 'other tokens'} from number {same} of {len(want)}"
-    say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known) in {end['prompt_s']:.2f} s, "
+    say(f"ask: {r['name']}: {s}{lg}{'' if strict else ' (only to be told)'}; prompt {end['prompt']} tokens ({end['cached']} known"
+        + (f", read before in {len(r['parts'])} parts and {before:.2f} s" if r.get("parts") else "") + f") in {end['prompt_s']:.2f} s, "
         f"answer {end['tokens']} in {end['decode_s']:.2f} s = {(end['tokens'] - 1) / max(end['decode_s'], 1e-9):.2f} a second"
         + (f", the first {r['mark']} at {(r['mark'] - 1) / (at[r['mark'] - 1] - at[0]):.2f} a second" if 1 < r.get("mark", 0) <= len(at) else "")
         + (f", the longest wait for one {gaps[-1] * 1000:.0f} ms" if gaps else ""))

@@ -57,6 +57,7 @@
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
         .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
+        .global q35_shift
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
         .global dnb_head_item, qp_gates, dn_gnorm
@@ -1227,7 +1228,29 @@ q35_prefill:
         neg     x0, x0
         bl      q35_shift
 7:      MPROF   15
-        ldr     x9, [sp, #QF_START]             // --gpu: a short prompt without it
+        bl      nx_ready                        // --gpu: a short prompt without it,
+        ADR_L   x9, gx_dnh_set                  // and one whose passes and experts
+        ldr     x9, [x9]                        // run on the NPU, which is faster
+        ADR_L   x10, gx_dnh                     // alone, unless the GPU is asked
+        ldr     x10, [x10]                      // for: heads of DeltaNet,
+        cmp     x9, #0
+        csel    x9, x10, xzr, ne
+        ADR_L   x10, gx_check                   // --gpu-check
+        ldr     x10, [x10]
+        orr     x9, x9, x10
+        ADR_L   x10, gx_share                   // or a share
+        ldr     x10, [x10]
+        mov     x11, #GX_SHARE_AUTO
+        eor     x10, x10, x11
+        orr     x9, x9, x10
+        ldr     x10, [sp, #QF_PASS]
+        ldr     x11, [sp, #QF_PASS2]
+        orr     x10, x10, x11
+        cmp     x10, #0
+        ccmp    x0, #0, #4, ne
+        ccmp    x9, #0, #0, ne
+        cset    x0, eq
+        ldr     x9, [sp, #QF_START]
         sub     x9, x20, x9
         bl      gpux_hold
         ldr     x9, [sp, #QF_PASS]              // the router's logits of the
@@ -1390,6 +1413,8 @@ q35_prefill:
         ldr     x3, [x19, #CTX_BUF_BINJ]
         mov     x4, #0
         bl      q4_pf_mix
+        ldr     x0, [sp, #QF_START]             // --xs-guess: experts of an answer's
+        bl      xg_ahead                        // pass read before the layer names them
         MPROF   9
         b       12f
 11:     ADR_L   x0, norm_item                   // (and the q8b slots)
@@ -1652,6 +1677,7 @@ q35_prefill:
         add     x3, x3, x25, lsl #4
         mov     x4, #1
         bl      q4_pf_mix
+        bl      xg_gates                        // (kept for --xs-guess)
         MPROF   12
         mov     x0, x24                         // the router's logits of the
         mov     x1, x25                         // pass to the GPU (gpux.s)
@@ -1668,7 +1694,9 @@ q35_prefill:
         ADR_L   x0, norm_item
         mov     x1, x26
         bl      tp_for
-15:     MPROF   21
+15:     ldr     x0, [sp, #QF_START]             // --xs: its experts that are not in
+        bl      xs_early                        // memory, read from now on (xstore.s)
+        MPROF   21
         ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26
         bl      tp_for
@@ -2013,6 +2041,20 @@ q35_prefill:
 21:     ADR_L   x0, q35_shsel_item
         mov     x1, x2
         bl      tp_for
+        add     x9, x25, x26                    // tokens to come, and the
+        cmp     x9, x20                         // experts of all so far known:
+        b.hs    22f                             // the weights of those with the
+        ldr     x1, [sp, #QF_START]             // most for the NPU, ahead (npux.s)
+        sub     x2, x9, x1
+        ADR_L   x9, mr_npu
+        ldr     x9, [x9]
+        cmp     x9, x2
+        b.ne    22f
+        mov     x0, x24
+        sub     x3, x20, x1
+        bl      nx_plan
+22:     ldr     x0, [sp, #QF_START]             // --xs: its experts, as on the CPU
+        bl      xs_early
         mov     x0, x24
         bl      npu_mm_run
         cbnz    x0, .Lqp_npu_err

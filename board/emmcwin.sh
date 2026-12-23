@@ -56,7 +56,7 @@ not_there "$FILE"
 b=$(free_bytes "$MNT")
 [ "$b" -ge $((MIB * 1048576 + LEAVE)) ] || quit 2 "$b bytes free on $MNT, the file takes $((MIB * 1048576)) and $LEAVE have to stay: not started"
 say "$MNT: $DEV, $b bytes free"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 own "$FILE"
 keeper & KEEPER=$!

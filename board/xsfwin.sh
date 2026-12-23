@@ -4,24 +4,30 @@
 # Run as root: nohup bash xsfwin.sh > nohup.out 2>&1 &
 #
 # window.conf says what is where and what is run:
-#   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them
-#   PLE               the n-gram table
-#   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has
+#   DENSE XS0 XS1     the model's files; SIZES="BYTES PATH ..." of every file: a window has written and compared them.
+#                     Without XS0 the model is DENSE alone, all of it in memory
+#   PLE               the n-gram table; nothing: the model has none
+#   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has; cpus_NAME: its CPUs
+#                     in place of the four A76 (with --npu all eight: the A55 get the weights ready for it); engine_NAME:
+#                     another build of the engine for this run, a file beside this script
 #   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
-#   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
+#   MEM ANSWERS CTX   MiB a run may take (mem_NAME: this run); seconds for its answers; the context's tokens
+#   ROOM WAIT         a run is asked nothing unless so many MiB are free WAIT s after its load: the others are run, exit 10
 #   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh);
 #   AWAKE_FROM        only from this run on
 #   FRESH             "RUN ...": before these runs the table's rows leave the page cache: every question is a new one again
 #   MMC CLOCK         the eMMC's controller (mmc0) and the clock in Hz it has to keep (guard.sh)
 #   EMMC_MAX          MB/s at which the eMMC may be read for 4 s (1.5 x LOAD_RATE); 0: no limit, the experts are on it
-#   COPY              a file that goes when the window ends, however it ends: experts that were copied to the eMMC for it
+#   COPY              files that go when the window ends, however it ends: experts that were copied to the eMMC for it
 #   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
 #   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
 #   FIRST_WRONG       1: a run with a wrong answer is the last one
 #   TALK TALK_HOST    a port and an address: nothing is asked here, the run is chat.py, a page to talk to the model, and
 #   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
+#   NPU GENTLE        1: a run uses the NPU (run_NAME=(--npu ...)); the seconds the engine has to end by itself (guard.sh)
+#   free_NAME         MiB of MemAvailable that the run before this one has to have left at its worst moment, else exit 10
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
@@ -35,7 +41,8 @@
 # than NETARGS' --rate, each piece compared with its CRC-32. Nothing is written there. A connection that ends or hangs
 # ends the run: every read gets an error after 10 s at most. The directory goes away with the window, however it ends.
 # Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
-# 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 9 the engine still runs (NPU), 10 too little memory
+# for a run (free_NAME, ROOM), 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 cd "$HERE" || exit 2
@@ -44,7 +51,8 @@ A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0 AWAKE_FROM= FRESH=
-WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800 NPU= GENTLE=60
+ROOM= WAIT=20
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -59,7 +67,7 @@ traps
 say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
 if [ -n "$TALK" ]; then ASKING="chat.py chat.html serve.py"; else ASKING="ask.py $ASK"; fi
-for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; done
+for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; more=engine_$r; ASKING+=" ${!more#./}"; done
 as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
@@ -80,10 +88,10 @@ while [ $# -ge 2 ]; do
   shift 2
 done
 say "the files have the sizes of window.conf"
-echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
+echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 DROPPED="is not needed any more"
-[ -n "$COPY" ] && own "$COPY"
+[ -n "$COPY" ] && own $COPY
 keeper & KEEPER=$!
 [ -n "$AWAKE" ] && SLEEPER=$SYS/$AWAKE/power/runtime_suspended_time      # (each step says how long it slept)
 [ -n "$AWAKE" ] && [ -z "$AWAKE_FROM" ] && stay_awake "$AWAKE"
@@ -120,23 +128,39 @@ print(f"{was:.1f} MB of it were in memory, {there():.1f} MB are now")' "$1" 2>&1
 ALSO=also
 
 [ -n "$TALK" ] && ANSWERS=$((TALK_FOR + 15))
-LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0 BEFORE= FULL=
+[ -n "$ROOM" ] && LIMIT=$((LIMIT + WAIT))
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
   ask=ask_$r; ask=${!ask:-$ASK}
   [ "$r" = "$AWAKE_FROM" ] && stay_awake "$AWAKE"
   case " $FRESH " in *" $r "*) forget "$PLE";; esac
-  opts=(--xs "$XS0" --xs2 "$XS1" -t $THREADS --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}")
+  need=free_$r
+  if [ -n "${!need}" ] && [ -n "$BEFORE" ]; then
+    least=$(awk -v n="$BEFORE" '$2 == n && (m == "" || $NF < m) { m = $NF } END { print m + 0 }' "$OUT/samples.txt")
+    say "$BEFORE left $least MiB at least, $r is run if that is ${!need} or more"
+    [ "$least" -ge "${!need}" ] || quit 10 "$r is not run"
+  fi
+  BEFORE=$r
+  mask=cpus_$r; mask=${!mask:-$A76} opts=(-t $THREADS)
+  bin=engine_$r; bin=${!bin:-$ENGINE}
+  [ -n "$XS0" ] && opts+=(--xs "$XS0" --xs2 "$XS1" --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55")
+  opts+=("${more[@]}")
   if [ -n "$TALK" ]; then
-    DONE=124                            # timeout's, when the time is over
-    run=(timeout -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B --ple "$PLE" --ctx $CTX --cpus "$A76"
+    DONE="12[45]"                       # timeout's, when the time is over: 124 from GNU, 125 from uutils (Ubuntu 25.10)
+    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$bin" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
-    run=(python3 -I ask.py "$ask" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --ple "$PLE" -c $CTX "${opts[@]}")
+    run=(env ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$bin" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
+  fi
+  began=$SECONDS mem=mem_$r
+  if [ -n "$ROOM" ]; then
+    avail; [ "$AVAIL" -lt $((FLOOR + ${!mem:-$MEM})) ] && { say "$r: TOO LITTLE MEMORY for it: $AVAIL MiB, it may take ${!mem:-$MEM} and $FLOOR have to stay"; FULL+=" $r"; continue; }
   fi
   # (a wrong answer ends the run with rc 1, and the others are still worth their time)
-  step "$r" $LIMIT $MEM 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
-  [ "$(tail -n 1 "$OUT/$r.txt")" = "rc $DONE" ] || WRONG+=" $r"
+  step "$r" $LIMIT "${!mem:-$MEM}" 0-7 bash -c '"$@"; echo "rc $?"' - "${run[@]}"
+  if [ -n "$ROOM" ] && [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 3" ]; then say "$r: TOO LITTLE MEMORY for it: it was asked nothing"; FULL+=" $r"; continue; fi
+  [[ $(tail -n 1 "$OUT/$r.txt") =~ ^rc\ $DONE$ ]] && { [ -z "$TALK" ] || [ $((SECONDS - began)) -ge "$TALK_FOR" ]; } || WRONG+=" $r"
   worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"
@@ -148,3 +172,4 @@ say "-- what came out"
 for r in "${RUNS[@]}"; do [ -e "$OUT/$r.txt" ] && grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
 [ -z "$WRONG" ] || quit 1 "not as they have to be:$WRONG"
 say "every answer is that of the board with 32 GB"
+[ -z "$FULL" ] || quit 10 "too little memory for:$FULL"

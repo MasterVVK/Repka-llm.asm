@@ -95,6 +95,51 @@ def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
 @case
+def in_memory(c):                               # no store of experts: the whole small model in memory, one run on CPUs of its own
+    a, b = (int(x) for x in c.conf["A76"].split("-"))
+    c.what.update(DENSE=MODEL, XS0="", XS1="", SIZES=f'"{os.path.getsize(MODEL)} {MODEL}"', run_one="()", cpus_one=f"{a}-{b - 1}"); c.start()
+    bad = c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+    return bad + (["experts were read from a file"] if "experts: read" in c.text() else [])
+@case
+def other_engine(c):                            # one run with another build
+    shutil.copy(c.pkg + "/asm-llm-xs", c.pkg + "/asm-llm-old"); open(c.pkg + "/asm-llm-old", "a").write("# older\n")
+    c.names = NAMES + ["asm-llm-old"]; c.what["engine_one"] = "./asm-llm-old"; seen = []
+    def look():
+        for _ in range(200):
+            for d in os.listdir("/proc"):
+                try: a = open(f"/proc/{d}/cmdline", "rb").read().split(b"\0")
+                except (OSError, ValueError): continue
+                if b"./asm-llm-old" in a and any(c.pkg.encode() in x for x in a): seen.append(d); return
+            time.sleep(0.2)
+    c.during(look, 1, "one")
+    return c.finish(0, ["md5 of .* asm-llm-old .*as in", "one: ask: .* 2 of 2 as they", "every answer is that of"]) + ([] if seen else ["the other build was not run"])
+@case
+def other_engine_unlisted(c): shutil.copy(c.pkg + "/asm-llm-xs", c.pkg + "/asm-llm-old"); c.what["engine_one"] = "./asm-llm-old"; c.start(); return c.finish(2, ["md5 of asm-llm-old: [0-9a-f]+, md5sums.txt has none"])
+@case
+def room(c):                                    # enough is free after each load, and one run may take more than the other
+    c.what.update(ROOM=12000, WAIT=1, mem_one=1900); c.start()
+    return c.finish(0, ["plain: PID [0-9]+, memory.max 2097152000", "one: PID [0-9]+, memory.max 1992294400", "ask: 12000 MiB of memory are free 1 s later, 12000 have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+@case
+def no_room_at_all(c):                          # not even started: it may take more than there is
+    c.what.update(ROOM=12000, WAIT=1, mem_plain=10465); c.start()
+    return c.finish(10, ["plain: TOO LITTLE MEMORY for it: 12000 MiB, it may take 10465 and 1536 have to stay", "one: ask: .* 2 of 2 as they", "every answer is that of", "too little memory for: plain\n"])
+@case
+def no_room(c):                                 # a run with too little is asked nothing, and the next one is started all the same
+    c.what.update(ROOM=12001, WAIT=1); c.start()
+    bad = c.finish(10, ["plain: TOO LITTLE MEMORY", "== one", "one: TOO LITTLE MEMORY", "the engine ended with rc 0", "too little memory for: plain one"])
+    return bad + (["something was asked"] if "ask: p6" in c.text() else [])
+@case
+def logits_kept(c):                             # one run's logits, for the next questions and the next run
+    p6, more = dict(c.ref[0], from0=True, cpu=True), dict(name="more", prompt=c.ref[0]["prompt"] + [1286], answer=[0], strict=False, from0=True)
+    c.ref = [dict(p6, keep="p6.f32"), {"as": "p6.f32", "near": ["p6.f32", 0], **p6}, dict(more, near=["p6.f32", 50])]
+    json.dump([{"as": "p6.f32", **p6}], open(c.pkg + "/ask-one.json", "w")); c.names = NAMES + ["ask-one.json"]; c.what["ask_one"] = "ask-one.json"; c.start()
+    return c.finish(0, ["plain: ask: p6: .*, the logits of p6.f32, KL 0 from p6.f32, the same token first", "plain: ask: more: .*, KL [0-9.e+-]+ from p6.f32", "one: ask: p6: .*, the logits of p6.f32", "every answer is that of"])
+@case
+def logits_other(c):
+    p6, more = dict(c.ref[0], from0=True, keep="p6.f32"), dict(name="more", prompt=c.ref[0]["prompt"] + [1286], answer=[0], strict=False, from0=True)
+    c.ref = [p6, {"as": "p6.f32", **more}, dict(more, near=["p6.f32", 1e-9])]; c.what["RUNS"] = "(plain)"; c.start()
+    return c.finish(1, ["more: .*NOT THE LOGITS OF p6.f32", "more: .*TOO FAR: KL [0-9.e+-]+ from p6.f32", "plain: ask: .* 1 of 3 as they", "not as they have to be: plain"])
+@case
 def fresh(c):                                   # one run as the disk is, one with it awake; the table is new to both; other questions for one
     disk = os.environ.get("PLE_ON_DISK")        # (a tmpfs keeps its pages)
     if disk: c.what["SIZES"] = c.what["SIZES"].replace(PLE, disk); c.what["PLE"] = disk
@@ -107,8 +152,8 @@ def fresh(c):                                   # one run as the disk is, one wi
     if t.count("MB of it were in memory") != 2: bad.append("the table was not left behind twice")
     return bad
 @case
-def talk(c):                                    # a page and the model behind it, for 25 s
-    port = 8300 + os.getpid() % 500
+def talk(c, port=0):                            # a page and the model behind it, for 25 s
+    port += 8300 + os.getpid() % 500
     for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
     c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
     c.what.update(TALK=port, TALK_FOR=25, RUNS="(plain)"); c.conf.pop("ANSWERS"); got = []
@@ -123,9 +168,52 @@ def talk(c):                                    # a page and the model behind it
     bad = c.finish(0, ["plain: PID", "the time to talk is over: 1 answers"])
     return bad + ([] if len(got) == 2 and b"<title>" in got[0] and got[1] == 3 else [f"not answered: {got[1:]}"]) + (["its words are in the log"] if "secret" in c.text() else [])
 @case
+def talk_uutils(c):                             # the Repka's timeout has another code for the time that is over
+    c.a.exe("timeout", '/usr/bin/timeout "$@"; r=$?; [ $r = 124 ] && r=125; exit $r'); return talk(c, 500)
+@case
+def talk_fails(c):                              # the engine does not start: that is not the end of the time
+    for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
+    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.a.exe("timeout", '/usr/bin/timeout "$@"; exit 125'); c.what.update(TALK=9300 + os.getpid() % 500, TALK_FOR=25, RUNS="(plain)", run_plain="(--xs-keep 5000)"); c.conf.pop("ANSWERS"); c.start()
+    return c.finish(1, ["not as they have to be: plain"])
+@case
 def bad_option(c): c.what["run_one"] = "(--xs-keep 5000)"; c.start(); return c.finish(1, ["one: ask: the engine has ended, rc 1|the engine has ended, rc 1", "not as they have to be: one"])
 @case
 def mmc(c): c.during(lambda: c.a.klines(MMC), 3, "plain"); return c.finish(3, ["STOP in plain: the kernel's log: .*CQE recovery"])
+def npu(c, on=1, more=""):                      # the engine writes down how it has ended: a signal to its shell leaves nothing
+    if on: c.what["NPU"] = 1
+    with open(c.pkg + "/asm-llm-xs", "w") as f: f.write(f'#!/bin/bash\n{QEMU} -cpu max {ENGINE} "$@"\nrc=$?{more}\necho "rc $rc" > {c.d}/engine.rc\n')
+def by_itself(c, bad, yes=True):
+    rc = open(c.d + "/engine.rc").read().strip() if os.path.exists(c.d + "/engine.rc") else "by a signal"
+    return bad + ([] if (rc in ("rc 0", "rc 1", "rc 141")) == yes else [f"the engine has ended: {rc}"])
+RKNPU = "[  200.000000] RKNPU: job: 0000000012345678, wait_count: 1, timeout\n"
+@case
+def npu_ok(c):                                  # what its driver says when all is well
+    npu(c); c.what["RUNS"] = "(plain)"; c.during(lambda: c.a.klines("[  200.000000] RKNPU: switch iommu domain from 1 to 0\n"), 1, "plain")
+    return by_itself(c, c.finish(0, ["kernel: .*switch iommu domain", "every answer is that of"]))
+@case
+def npu_line(c): npu(c); c.during(lambda: c.a.klines(RKNPU), 3, "plain"); return by_itself(c, c.finish(3, ["STOP in plain: the kernel's log: .*RKNPU", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_memory(c): npu(c); c.during(lambda: c.a.mem(1500), 6, "plain"); return by_itself(c, c.finish(5, ["STOP in plain: MemAvailable 1500 MiB", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_term(c): npu(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 3, "plain"); return by_itself(c, c.finish(143, ["stopped by TERM", "the engine has ended by itself after [0-9]+ s"]))
+@case
+def npu_stuck(c):                               # nobody ends the engine: it still runs when the window is over
+    npu(c, 1, "; sleep 30"); c.what["GENTLE"] = 9; c.during(lambda: c.a.klines(RKNPU), 2, "plain")
+    bad = c.finish(9, ["THE ENGINE STILL RUNS after 9 s and is left alone, .*: PID [0-9]+", "window over in .* exit code 9"])
+    alone = [b for b in bad if b.startswith("still running")]
+    for _ in range(80):
+        if os.path.exists(c.d + "/engine.rc"): break
+        time.sleep(0.5)
+    return by_itself(c, [b for b in bad if b not in alone] + ([] if alone else ["the engine was gone"]))
+@case
+def npu_little(c):                              # the run before has left too little for the next one
+    c.what.update(NPU=1, free_plain=99999, free_one=12001); c.start(); return c.finish(10, ["plain left 12000 MiB at least, one is run if that is 12001 or more", "one is not run"])
+@case
+def npu_enough(c): c.what.update(NPU=1, free_one=12000); c.start(); return c.finish(0, ["plain left 12000 MiB at least", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+@case
+def npu_unused(c):                              # a window without the NPU: its driver's lines are only written down
+    npu(c, 0); c.what["RUNS"] = "(plain)"; c.during(lambda: c.a.klines(RKNPU), 1, "plain"); return by_itself(c, c.finish(0, ["kernel: .*RKNPU", "every answer is that of"]))
 @case
 def emmc_fast(c):                               # the dense file comes back page by page
     def fast(n=[1000]):

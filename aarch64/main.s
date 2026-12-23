@@ -60,6 +60,9 @@
         .equ SRV_SLOTS, 3
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
+        .equ SRV_SYS_MIN, 8                     // before the first turn of a user, with the
+                                                // prompts on the CPU: these
+        .equ SRV_PART,  18                      // the flags' bit of a part of a question
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
 
 
@@ -224,6 +227,9 @@ _start:
         FLAG    flg_xsthr, .Lopt_xsthr
         FLAG    flg_xscheck, .Lopt_xscheck
         FLAG    flg_xskeep, .Lopt_xskeep
+        FLAG    flg_xsawake, .Lopt_xsawake
+        FLAG    flg_xsguess, .Lopt_xsguess
+        FLAG    flg_xsidle, .Lopt_xsidle
         FLAG    flg_loadrate, .Lopt_xsrate
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
@@ -444,13 +450,18 @@ _start:
         ADR_L   x1, xs_path
         str     x0, [x1, #8]
         b       .Lnext
-        .irp    o, mem, thr, check, keep, rate
+        .irp    o, mem, thr, check, keep, rate, awake, idle
 .Lopt_xs\o: NEXT_ARG x0
         bl      parse_u64
         ADR_L   x1, xs_opt_\o
         str     x0, [x1]
         b       .Lnext
         .endr
+.Lopt_xsguess: NEXT_ARG x0           // xguess.s
+        bl      parse_u64
+        ADR_L   x1, xg_opt_n
+        str     x0, [x1]
+        b       .Lnext
 .Lopt_xscpus: NEXT_ARG x0            // a list: 0-3 or 0,1
         bl      xs_parse_cpus
         cbz     x0, .Lusage
@@ -581,6 +592,7 @@ _start:
         ldr     x0, [x24, #O_TOKENIZE]  // a model whose experts are on disk
         cbnz    x0, .Lxs_ready
         bl      xs_open
+        bl      xg_open                 // --xs-guess (xguess.s)
         ldr     x0, [x24, #O_GPU]       // (their rows are not where --gpu reads)
         cbz     x0, .Lxs_ready
         ADR_L   x0, xs_st
@@ -1501,8 +1513,13 @@ _start:
         ADR_L   x1, msg_close_nl
         bl      write_cstr
         bl      xs_report               // the experts read from disk
+        bl      xg_report
 .Lmtp_report:
-        ldr     x0, [x24, #O_MTPS]      // --mtp-stats
+        ldr     x0, [x24, #O_MTPS]      // --mtp-stats (not for a part of a
+        ADR_L   x9, srv_part            // question)
+        ldr     x9, [x9]
+        cmp     x9, #0
+        csel    x0, x0, xzr, eq
         cbz     x0, 76f
         ADR_L   x9, mtp_on
         ldr     x9, [x9]
@@ -1639,7 +1656,10 @@ _start:
         //            prompt is the first k tokens of the last prompt and its
         //            answer (an end token not among them), then the text's;
         //            bit 14: v6 and v7, from position 0 whatever states are
-        //            there
+        //            there; bit 18: v6 and v7, the start of a question that is
+        //            still being typed (with 1 as the most tokens): it is run
+        //            for the longer one that comes next, and the state before
+        //            the question stays for one that was changed
         //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
         //            attention on the NPU, threads: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
@@ -1659,7 +1679,13 @@ _start:
         mov     x23, #0
         b       .Lnpu_setup
 .Lsrv_ready:
-        ADR_L   x9, gx_share            // the GPU's settings given at start
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the embedding's rows into the
+        cbz     x0, 1f                  // page cache, behind the requests
+        ADR_L   x9, xs_path             // (not with --xs: there the memory is
+        ldr     x9, [x9]                // for experts)
+        cbnz    x9, 1f
+        bl      emb_warm
+1:      ADR_L   x9, gx_share            // the GPU's settings given at start
         ldr     x0, [x9]
         ADR_L   x9, gx_check
         ldr     x1, [x9]
@@ -1716,6 +1742,8 @@ _start:
         mov     x2, #24
         bl      sys_write_all
 .Lsrv_loop:
+        bl      xs_idle                 // --xs-idle: until a request waits
+.Lsrv_next:
         mov     x0, #0                  // up to the 'R' of a header (a stop
         ADR_L   x1, srv_hdr             // byte that came after the end is
         mov     x2, #1                  // dropped here)
@@ -1912,7 +1940,11 @@ _start:
         mov     x1, x9
         mov     x2, #40
         bl      sys_write_all
+        ADR_L   x9, srv_part            // a part of a question: told with the
+        ldr     x9, [x9]                // whole one, and its experts stay
+        cbnz    x9, .Lsrv_next
         bl      xs_report               // the experts read from disk
+        bl      xg_report
         b       .Lsrv_loop
 .Lsrv_exit:
         ldr     x0, [x24, #O_GPU]
@@ -1936,15 +1968,25 @@ _start:
 // Snapshots after more tokens are gone. A prompt that starts from none of them
 // or from SLOT_SYS or SLOT_PREV may leave one on its way (q35_cut, its slot in
 // srv_wslot; srv_snapshot counts it when the prompt is done): before its first
-// turn of a user into SLOT_SYS (the next chat's start), or, when it leaves the
+// turn of a user into SLOT_SYS (the next chat's start; SRV_SYS_MIN tokens are
+// enough on the CPU), or, when it leaves the
 // tokens in common SRV_SNAP_MIN or more after the start, at the last multiple of
 // 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
-// position 0, and no snapshots. x23-x25 as in main.
+// position 0, and no snapshots. While a question is being typed (flags bit 18:
+// this prompt is a part of it, srv_part: the last one was) SLOT_PREV stays what
+// it was before the first part. x23-x25 as in main.
 srv_reuse:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
-        str     x21, [sp, #32]
+        stp     x21, x22, [sp, #32]
         mov     x20, #0                 // the start
+        ADR_L   x9, srv_hdr
+        ldr     w10, [x9, #12]
+        ubfx    x10, x10, #SRV_PART, #1
+        ADR_L   x9, srv_part
+        ldr     x22, [x9]               // x22: bit 0 the last one was a part,
+        str     x10, [x9]               // bit 1 this one is
+        orr     x22, x22, x10, lsl #1
         ADR_L   x9, mtp_from
         str     xzr, [x9]
         ADR_L   x9, q35_cut
@@ -1985,10 +2027,11 @@ srv_reuse:
         ldr     x10, [x9]
         ADR_L   x9, mtp_from
         str     x10, [x9]
+        tbnz    x22, #0, 21f
         mov     x0, #SLOT_PREV
         mov     x1, x20
         bl      srv_save_slot
-        bl      srv_forget
+21:     bl      srv_forget
         b       9f
 3:      ADR_L   x9, srv_slot            // or the snapshot after the most tokens
         mov     x21, #SRV_SLOTS
@@ -2042,11 +2085,17 @@ srv_reuse:
         b.eq    71f
         add     x15, x15, #1
         b       7b
-71:     mov     x16, #SLOT_SYS
-        cmp     x15, x13                // SRV_SNAP_MIN tokens or more, after the
-        ccmp    x15, x20, #0, hs        // start
+71:     ADR_L   x9, g_npu_on            // SRV_SYS_MIN tokens or more, after the
+        ldr     x9, [x9]                // start: every new chat begins with them.
+        mov     x16, #SRV_SYS_MIN       // (On the NPU a token costs less than its
+        cmp     x9, #0                  // share of the pass that the cut adds.)
+        csel    x9, x13, x16, ne
+        mov     x16, #SLOT_SYS
+        cmp     x15, x9
+        ccmp    x15, x20, #0, hs
         b.hi    81f
-8:      mov     x16, #SLOT_PREV         // or at the end of the common ones, if
+8:      cbnz    x22, 9f
+        mov     x16, #SLOT_PREV         // or at the end of the common ones, if
         and     x15, x19, #~15          // it does not end there?
         add     x13, x13, x20
         cmp     x15, x13
@@ -2061,7 +2110,7 @@ srv_reuse:
         ADR_L   x9, q35_cut
         stp     x15, x10, [x9]
 9:      str     x20, [x24, #O_START]
-        ldr     x21, [sp, #32]
+        ldp     x21, x22, [sp, #32]
         ldp     x19, x20, [sp, #16]
         ldp     x29, x30, [sp], #48
         ret
@@ -2702,6 +2751,21 @@ srv_emit:
 // uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
 // client left, or a stop string of serve.py came out), which is read; 0 else
 srv_stopped:
+        stp     x29, x30, [sp, #-16]!
+        bl      srv_waiting
+        cbz     x0, 9f
+        mov     x0, #0
+        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
+        mov     x2, #1
+        SYSCALL SYS_read
+        mov     x0, #1
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// uint64 srv_waiting(void) -> 1 when stdin has something to read or has ended,
+// else 0
+        .global srv_waiting
+srv_waiting:
         stp     x29, x30, [sp, #-32]!
         str     xzr, [sp, #16]          // struct pollfd: fd 0, POLLIN
         mov     w0, #1
@@ -2713,15 +2777,8 @@ srv_stopped:
         mov     x4, #0
         SYSCALL SYS_ppoll
         cmp     x0, #1
-        b.lt    8f
-        mov     x0, #0
-        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
-        mov     x2, #1
-        SYSCALL SYS_read
-        mov     x0, #1
-        b       9f
-8:      mov     x0, #0
-9:      ldp     x29, x30, [sp], #32
+        cset    x0, ge
+        ldp     x29, x30, [sp], #32
         ret
 
 // void hold_wait(const char *path x0): --hold, after the load and every setup
@@ -2933,6 +2990,9 @@ flg_xscpus: .asciz "--xs-cpus"
 flg_xsthr: .asciz "--xs-threads"
 flg_xscheck: .asciz "--xs-check"
 flg_xskeep: .asciz "--xs-keep"
+flg_xsawake: .asciz "--xs-awake"
+flg_xsguess: .asciz "--xs-guess"
+flg_xsidle: .asciz "--xs-idle"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
@@ -3020,7 +3080,9 @@ msg_usage:
         .ascii "  --npu-min <n>        Qwen3.6/Qwen4 with --npu: prompts of fewer tokens on the CPU (default 34)\n"
         .ascii "  --gpu                The prompt's experts with the most tokens on the Mali-G610 (Q4_K or IQ4_XS gate/up, Q4_K\n"
         .ascii "                       or Q5_K down; without the kernels empty dispatches run and those experts stay on the CPU)\n"
-        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the last layer's times)\n"
+        .ascii "  --gpu-share <pct>    With --gpu: the GPU's percent of each layer's (token, expert) pairs (default auto: by the\n"
+        .ascii "                       last layer's times; none in a Qwen4 prompt on the NPU, which is faster without the GPU,\n"
+        .ascii "                       unless --gpu-dnh or --gpu-check is given)\n"
         .ascii "  --gpu-min <n>        With --gpu: Qwen3.6/Qwen4 prompts of fewer tokens without the GPU (default 128)\n"
         .ascii "  --gpu-cpus <list>    With --gpu: the CPUs of the GPU thread (the first) and of its helpers, which make the\n"
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
@@ -3070,6 +3132,14 @@ msg_usage:
         .ascii "                       threads leave); --xs-threads <n>: how many a disk (1-8, default 2)\n"
         .ascii "  --xs-keep <n>        With --xs: the n most popular experts stay in memory (default 0), for a slow second disk\n"
         .ascii "                       that holds just these\n"
+        .ascii "  --xs-guess <n>       With --xs and --mtp-spec: up to n experts (1-8) that a layer of an answer will miss are\n"
+        .ascii "                       guessed and read before the layer names them (default: 0)\n"
+        .ascii "  --xs-idle <n>        With --xs and --serve: while no request waits, the most popular experts take the places of\n"
+        .ascii "                       those that the last n passes did not use (default 0: never), so that a question about\n"
+        .ascii "                       something else finds more of its experts in memory\n"
+        .ascii "  --xs-awake <ms>      With --xs2: 4 KiB of the second disk read after so many ms without a row of the n-gram table to\n"
+        .ascii "                       ask for, while a prompt or an answer is made: for a disk whose controller falls asleep\n"
+        .ascii "                       between them (default 0: never)\n"
         .ascii "  --load-rate <MB/s>   For a disk that does not bear more: the files of -m, --mtp, --mtp-pq and --head-pq and the\n"
         .ascii "                       experts that --xs2 gives at the start are read no faster, one request at a time (default 0:\n"
         .ascii "                       no limit)\n"
@@ -3125,6 +3195,7 @@ srv_live_n: .skip 8                     // srv_live: the tokens of the state in
 srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
 srv_mfrom: .skip 8                      // first entry the MTP block lacks
 srv_keep: .skip 8                       // flags bit 13
+srv_part: .skip 8                       // flags bit 18 of the last prompt
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
 mtp_from: .skip 8                       // the first MTP entry a prompt makes

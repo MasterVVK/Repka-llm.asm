@@ -36,6 +36,12 @@ A chat that goes on is not read again: the engine (.asmbin v6 and v7) has the
 states after its last answer, after and before the last prompt, and before the
 first turn of a user, and runs what follows the furthest of them that fits; with
 Qwen4's template it also keeps its own tokens of the answers sent back.
+A question can be read while it is being typed (Qwen4): a chat request with
+"typing": true, its last message as far as it is typed, runs the whole words of
+it, up to PART characters more at a time, and answers {"read": characters,
+"more": true when it stopped at PART}; it never waits for its turn ("busy":
+true), and nobody else's chat loses its place to it for TALK_S seconds. The
+question itself then starts where the reading ended.
 The template is rendered as text, so special-token strings inside messages
 become those tokens (as with the Jinja templates of other servers; Qwen4's
 reference encoder keeps them as text).
@@ -46,6 +52,7 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import select
 import socket
 import struct
@@ -62,6 +69,14 @@ STOP_BYTE = b"S"
 LEFT_S = 900                    # an engine that does not stop in this time is lost (it does so after the prompt at the
                                 # earliest, and a long one takes minutes)
 KEEP = 1 << 13                  # request flag: the text goes on after the first tokens of the last request's
+TYPING = 1 << 18                # request flag: the start of a question that is still being typed
+PART = 200                      # characters of one that are read at a time: a request that comes meanwhile waits for them
+TALK_S = 120                    # so long another client's chat keeps its place in the engine
+# What a text has to go on with after a place in the last one, for its tokens up to there to be the same (Engine.marks):
+ANYTHING = re.compile("")                       # after the template's last token
+TURN_END = re.compile(r"<\|im_end\|>")          # after an answer
+WORD_END = re.compile(r" |<\|im_end\|>")        # after a word of a question: a letter more would be another word
+NO_SPACE = re.compile(r"\S")                    # before a question: a space would join the line's end in one token
 STOPS = {0: "stop", 1: "length", 2: "length", 3: "stop"}
 ERRORS = {1: "the prompt has no tokens",
           2: "the prompt does not fit the context",
@@ -86,11 +101,13 @@ class Engine:
         if magic != MAGIC_READY:
             raise EngineGone("no ready frame from the engine")
         self.lock = threading.Lock()
+        self.count = threading.Lock()   # of waiting
         self.lost = None        # stop()'s timer
         self.waiting = 0
         self.served = 0
         self.said = ""          # the last chat's text with its answer, as the template renders them
-        self.marks = []         # places in it: (characters, the engine's tokens up to there, what must follow)
+        self.marks = []         # places in it: (characters, the engine's tokens up to there, what must follow, a regexp)
+        self.owner = (None, 0)  # who asked last, and when
 
     def read(self, n):
         b = self.p.stdout.read(n)
@@ -144,15 +161,19 @@ class Engine:
             return ("error", b, n_prompt)
         return ("token", a, self.read(b))
 
-    def run_chat(self, text, max_tokens):
+    def known(self, text):
+        """The marks that text goes on from."""
+        return [m for m in self.marks if len(text) > m[0] and m[2].match(text, m[0])
+                and text.startswith(self.said[:m[0]])]
+
+    def run_chat(self, text, max_tokens, flags=0):
         """run() of a chat's text (self.lock held). When it goes on from a
         place in the last chat's (marks), the engine takes its own tokens up
         to there, and only the rest is sent."""
-        marks = [m for m in self.marks if len(text) > m[0] and text.startswith(m[2], m[0])
-                 and text.startswith(self.said[:m[0]])]
+        marks = self.known(text)
         if marks:
             chars, tokens, _ = marks[-1]
-            it = self.run(struct.pack("<I", tokens) + text[chars:].encode("utf-8"), max_tokens, KEEP)
+            it = self.run(struct.pack("<I", tokens) + text[chars:].encode("utf-8"), max_tokens, KEEP | flags)
             try:
                 ev = next(it)
                 if ev[:2] != ("error", 4):
@@ -162,16 +183,46 @@ class Engine:
                     return
             finally:
                 it.close()
-        yield from self.run(text, max_tokens)
+        yield from self.run(text, max_tokens, flags)
 
-    def mark(self, text, answer, prompt_tokens, completion_tokens):
+    def read_ahead(self, text, start, who):
+        """Runs the start of a question that is still being typed: text is the
+        chat's up to what is typed now, which begins at start. It ends before
+        a space that follows a word: up to there the tokens are the same
+        whatever comes next. -> the answer to the client."""
+        if self.waiting or not self.lock.acquire(blocking=False):
+            return {"read": 0, "busy": True}
+        try:
+            if self.owner[0] not in (None, who) and time.monotonic() - self.owner[1] < TALK_S:
+                return {"read": 0, "busy": True}        # (every chat begins alike: a mark there is no sign of a chat of theirs)
+            marks = self.known(text)
+            done = marks[-1][0] if marks else 0
+            ends = [i for i in range(start + 1, len(text)) if text[i] == " " and not text[i - 1].isspace()]
+            if text[start:start + 1].strip():       # (what comes before the question)
+                ends.insert(0, start)
+            ends = [i for i in ends if i > done]
+            if not ends:
+                return {"read": max(done - start, 0)}
+            end = max([i for i in ends if i <= max(done, start) + PART] or ends[:1])
+            for ev in self.run_chat(text[:end], 1, TYPING):
+                if ev[0] == "error":
+                    return {"read": max(done - start, 0), "error": ERRORS.get(ev[1], "engine error %d" % ev[1])}
+            self.mark(text[:end], None, ev[1]["prompt_tokens"], 0, NO_SPACE if end == start else WORD_END)
+            self.owner = (who, time.monotonic())
+            return {"read": end - start, "more": end < ends[-1], "tokens": ev[1]["prompt_tokens"],
+                    "ms": round(ev[1]["prompt_s"] * 1e3, 1)}
+        finally:
+            self.lock.release()
+
+    def mark(self, text, answer, prompt_tokens, completion_tokens, follows=ANYTHING):
         """After run_chat: the places at the end of its text and of the answer
         (as the template renders it before the turn's end; None: when that is
-        not the text of its tokens)."""
+        not the text of its tokens). follows: what the text has to go on with
+        for its tokens to stay those of the whole."""
         self.said = text + (answer or "")
-        self.marks.append((len(text), prompt_tokens, ""))
+        self.marks.append((len(text), prompt_tokens, follows))
         if answer is not None:
-            self.marks.append((len(self.said), prompt_tokens + completion_tokens, "<|im_end|>"))
+            self.marks.append((len(self.said), prompt_tokens + completion_tokens, TURN_END))
 
     def stop(self):
         """Stops the request in progress after its current token. An engine
@@ -322,9 +373,11 @@ class Output:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "asm-llm-serve"
+    typed = False                       # a request about a question that is still being typed
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+        if not self.typed:              # (many of them come with every question)
+            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
     def send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -388,6 +441,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(text, str) or not text:
                 return self.error(400, "prompt: a non-empty string is required")
             think = False
+        if req.get("typing"):
+            return self.typing(req.get("messages"), text, chat and cfg.family == "qwen4")
         stops = req.get("stop") or []
         stops = [stops] if isinstance(stops, str) else list(stops)
         max_tokens = req.get("max_completion_tokens", req.get("max_tokens")) or 0
@@ -398,6 +453,21 @@ class Handler(BaseHTTPRequestHandler):
         self.generate(chat, text, min(max_tokens, 0xFFFFFFFF), stops, stream, bool(opts.get("include_usage")),
                       inside)
 
+    def typing(self, messages, text, qwen4):
+        """The last question as far as it is typed; text: the chat's as if it were whole."""
+        if not qwen4 or messages[-1].get("role", "user") != "user":
+            return self.error(400, "typing: only a chat of Qwen4 whose last message is the user's")
+        end = text.rindex("<|im_end|>\n<|im_start|>assistant\n<think>")
+        try:
+            told = self.server.engine.read_ahead(text[:end], end - len(text_of(messages[-1].get("content"))),
+                                                 self.client_address[0])
+        except EngineGone as e:
+            sys.stderr.write("engine gone: %s\n" % e)
+            os._exit(1)
+        self.typed = True
+        self.send_json(200, dict({"object": "chat.typing"}, **told))
+        self.typed = False
+
     def generate(self, chat, text, max_tokens, stops, stream, usage_chunk, inside=False):
         eng, cfg = self.server.engine, self.server.cfg
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
@@ -405,9 +475,11 @@ class Handler(BaseHTTPRequestHandler):
         kind = "chat.completion" if chat else "text_completion"
         out = Output(stops, THINK_IDS.get(eng.vocab, (-1, -1)), inside)
         t0 = time.time()
-        eng.waiting += 1
+        with eng.count:
+            eng.waiting += 1
         with eng.lock:
-            eng.waiting -= 1
+            with eng.count:
+                eng.waiting -= 1
             if self.gone():
                 self.close_connection = True
                 sys.stderr.write("%s left before its turn\n" % rid)
@@ -446,6 +518,7 @@ class Handler(BaseHTTPRequestHandler):
             r, c = out.flush()
             if chat and cfg.family == "qwen4":
                 eng.mark(text, out.answer(), end["prompt_tokens"], end["completion_tokens"])
+            eng.owner = (self.client_address[0], time.monotonic())
         finish = "stop" if out.hit else STOPS.get(end["stop"], "stop")
         usage = {"prompt_tokens": end["prompt_tokens"], "completion_tokens": end["completion_tokens"],
                  "total_tokens": end["prompt_tokens"] + end["completion_tokens"],
