@@ -13,11 +13,16 @@
 #   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
 #   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh)
 #   MMC CLOCK         the eMMC's controller (mmc0) and the clock in Hz it has to keep (guard.sh)
+#   EMMC_MAX          MB/s at which the eMMC may be read for 4 s (1.5 x LOAD_RATE); 0: no limit, the experts are on it
+#   COPY              a file that goes when the window ends, however it ends: experts that were copied to the eMMC for it
+#   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
+#   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
+#   FIRST_WRONG       1: a run with a wrong answer is the last one
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
-# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C,
+# res-DATE-TIME/. No service or frequency is touched, and no setting but those of AWAKE and SWAP. Guards: any sensor at 85 C,
 # MemAvailable below 1.5 GiB, new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time
 # limits, and the eMMC's own: read at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit
 # into MEM and came back page by page.
@@ -34,10 +39,12 @@ cd "$HERE" || exit 2
 A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
-SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES=
+SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0
+WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
+EMMC_MAX=${EMMC_MAX:-$((LOAD_RATE * 3 / 2))}
 DISKS="nvme0n1 mmcblk0"
 OUT=$HERE/res-$(date -u +%Y%m%d-%H%M%S)
 mkdir "$OUT" || exit 2
@@ -51,6 +58,7 @@ as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
 mmc_at_start
+worn_says "at the start"
 [ ${#RUNS[@]} -gt 0 ] || quit 2 "window.conf has no RUNS"
 if [ -n "$NET" ]; then
   command -v ssh > /dev/null && command -v fusermount3 > /dev/null || quit 2 "no ssh or no fusermount3 here"
@@ -68,8 +76,11 @@ done
 say "the files have the sizes of window.conf"
 echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
+DROPPED="is not needed any more"
+[ -n "$COPY" ] && own "$COPY"
 keeper & KEEPER=$!
 [ -n "$AWAKE" ] && stay_awake "$AWAKE"
+[ -n "$SWAP" ] && swap_on "$SWAP"
 
 AT= WAS= FAST=0 PEAK=0
 emmc() { # with every look at the kernel's log: how fast the eMMC is read; what the run has in memory, into memory.txt
@@ -78,12 +89,12 @@ emmc() { # with every look at the kernel's log: how fast the eMMC is read; what 
   if [ -n "$AT" ] && [ $((now - AT)) -gt 500000 ]; then
     v=$(((r - WAS) * 512 / (now - AT)))         # bytes in a microsecond: MB/s
     [ $v -gt $PEAK ] && PEAK=$v
-    if [ $v -gt $((LOAD_RATE * 3 / 2)) ]; then FAST=$((FAST + 1)); else FAST=0; fi
-    [ $FAST -ge 2 ] && { WHY="the eMMC is read at $v MB/s, it should be $LOAD_RATE at most"; CODE=4; FAST=0; }
+    if [ "$EMMC_MAX" -gt 0 ] && [ $v -gt "$EMMC_MAX" ]; then FAST=$((FAST + 1)); else FAST=0; fi
+    [ $FAST -ge 2 ] && { WHY="the eMMC is read at $v MB/s, it should be $EMMC_MAX at most"; CODE=4; FAST=0; }
     AT=$now WAS=$r
   fi
   [ -n "$AT" ] || { AT=$now WAS=$r; }
-  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|workingset_refault_file)$/ { s = s " " $1 " " $2 }
+  [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|swapcached|workingset_refault_file|workingset_refault_anon|pswpin|pswpout)$/ { s = s " " $1 " " $2 }
     END { print t, "emmc_mb_s", v s }' "$CG/memory.stat" >> "$OUT/memory.txt" 2>/dev/null
 }
 also() { emmc; [ -n "$WHY" ] || net_look; [ -n "$WHY" ] || source_look; }
@@ -97,11 +108,13 @@ for r in "${RUNS[@]}"; do
     python3 -I ask.py "$ASK" "$OUT/logits.bin" "$A76" "$ENGINE" -m "$DENSE" --xs "$XS0" --xs2 "$XS1" --ple "$PLE" -t $THREADS -c $CTX \
     --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
   [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
+  worn_says "$r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"
   PEAK=0
+  [ -n "$WRONG" ] && [ "$FIRST_WRONG" = 1 ] && { say "a wrong answer: nothing more is run"; break; }
 done
 say "-- what came out"
-for r in "${RUNS[@]}"; do grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
+for r in "${RUNS[@]}"; do [ -e "$OUT/$r.txt" ] && grep -a -h -E '^ask: |experts: |load   :|draft|mtp' "$OUT/$r.txt" | grep -v '^ask: tokens' | sed "s/^/$r: /" | while read -r l; do say "$l"; done; done
 [ -z "$WRONG" ] || quit 1 "not as they have to be:$WRONG"
 say "every answer is that of the board with 32 GB"

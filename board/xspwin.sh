@@ -11,6 +11,7 @@
 #   KIND=files LIST     whole files by a list of filecopy.py
 #   LEAVE VERIFY_RATE   bytes that have to stay free; MB/s at which the files are read back (0: no limit)
 #   AWAKE               the disk's controller under /sys, when it must not sleep while the window lasts (guard.sh)
+#   MMC CLOCK           an mmc controller (mmc0) and the clock in Hz it has to keep: another one ends the window (guard.sh)
 #
 #   source  a connection to the other board that only looks: its sensors, memory and kernel lines
 #   pack    another one, where the sender runs from memory (python3 -c and a memfd: no file is written there). It reads
@@ -37,7 +38,7 @@ SRC_FLOOR=512                           # MiB: least MemAvailable of the other b
 RATE=50 VERIFY_RATE=0 LEAVE=            # MB/s, MB/s, bytes
 IO=1024                                 # KiB: the largest request to the disk, one at a time
 MEM=700                                 # MiB: MemoryMax of a step
-KIND= RECIPE= MODEL= OVERLAY= FILES= LIST= PACK_MAX= VERIFY_MAX= AWAKE=
+KIND= RECIPE= MODEL= OVERLAY= FILES= LIST= PACK_MAX= VERIFY_MAX= AWAKE= MMC= CLOCK=
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
 DISKS="${DEV##*/}"
@@ -67,6 +68,7 @@ case $KIND in
   *) quit 2 "window.conf: KIND=$KIND";;
 esac
 on_disk "$MNT" "$DEV"
+mmc_at_start
 [ -d "$DIR" ] && [ "$(stat -c %d "$DIR")" = "$(stat -c %d "$MNT")" ] || quit 2 "$DIR is not a directory of $MNT: not started"
 ALL=() PARTS=() OUTS= ONLY= SIZE=0       # the files, their unfinished names, xspack's options, bytes
 if [ "$KIND" = recipe ]; then

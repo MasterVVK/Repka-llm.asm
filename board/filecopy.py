@@ -8,6 +8,9 @@ Whole files from one board to another without hurry; for board/xspwin.sh (KIND=f
   python3 -I filecopy.py LIST check DIR RATE   each DIR/NAME.part read back from the disk; if all are right they get
                                                their NAMEs. RATE 0: no limit
 
+  python3 -I filecopy.py copy FROM TO RATE     one file from one disk of a board to another, for board/xscwin.sh: TO must
+                                               not exist; what is written is not compared here
+
 LIST has a line for each file: NAME BYTES ALGORITHM SUM PATH, with NAME here, PATH there and hashlib's ALGORITHM. The
 sum is compared three times: of what the one board has read, of what has come over, of what the other's disk gives
 back. Both disks are asked for one MiB at a time, past the page cache. Nothing that exists is written over. Standard
@@ -123,6 +126,27 @@ def recv(files, where):
         die("the stream goes on after the last file")
 
 
+def copy(source, there, rate):
+    size, told, t0 = os.stat(source).st_size, time.monotonic(), time.monotonic()
+    fd = direct(there, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    os.posix_fallocate(fd, 0, size)
+    at, slow = 0, 0.0
+    for b in blocks(source, size, rate):        # (whole pages: the views end where the file does)
+        if len(b) % PAGE:
+            die(f"{source}: {size} bytes are not whole pages")
+        t = time.monotonic()
+        if os.pwrite(fd, b, at) != len(b):
+            die(f"{there}: a short write at {at}")
+        slow = max(slow, time.monotonic() - t)
+        at += len(b)
+        if time.monotonic() - told >= 5:
+            told = time.monotonic()
+            print(f"{at / 1e6:.0f} of {size / 1e6:.0f} MB, the slowest write {slow * 1e3:.0f} ms", flush=True)
+    os.fsync(fd)
+    os.close(fd)
+    print(f"{there}: written, {size} bytes in {time.monotonic() - t0:.0f} s, the slowest write {slow * 1e3:.0f} ms", flush=True)
+
+
 def check(files, where, rate):
     for name, size, algorithm, digest, _ in files:
         h, t = hashlib.new(algorithm), time.monotonic()
@@ -139,6 +163,9 @@ def check(files, where, rate):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "copy":
+        copy(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+        sys.exit(0)
     files, what, n = listed(sys.argv[1]), sys.argv[2], sys.argv[3:]
     if what == "send":
         try:

@@ -7,7 +7,12 @@
 # that sets WHY and CODE too, called with every look), SRC and SRC_FLOOR (a second board, user@address, and the least
 # MemAvailable there, MiB), NET (a directory of netdisk.py, files of the second board), DROPPED
 # (what the log says of a file that is removed), MMC and CLOCK (an mmc controller, mmc0, and the clock in Hz it has to keep).
-# stay_awake is the only thing here that changes a setting of the board, and the window's end puts it back.
+# For a window that has to read a disk with known errors: WORN and WORN_MMC (the disk, mmcblk0, and its controller, mmc0),
+# WORN_MAX (MB that may be read from it), SPARE and SPARE_FAST (how many "running CQE recovery" the window may live with, in
+# all and within 10 s; the kernel gets over them by itself). Without them the first new line of a disk ends the window.
+# SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap; its pages go to the disk
+# itself, not into zswap, which would first try to compress them in memory.
+# stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
 # 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
 ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
@@ -55,6 +60,44 @@ kbad() { # those of KNEW that end the window
   grep -E '\b(WARNING|BUG|Oops)\b|[Cc]all [Tt]race|I/O error|EXT4-fs (error|warning)|Internal error|Unable to handle|SError|lockup|blocked for more than|detected stall|[Oo]ut of memory|oom-kill|page allocation failure|Bus Error|AER:' <<< "$KNEW"
   grep -iE 'mmc|nvme' <<< "$KNEW" | grep -vE 'EXT4-fs \([^)]*\): (mounted|unmounting|re-mounted)|I/O error|EXT4-fs (error|warning)|Bus Error|AER:'
 }
+RECOVERY='mmc[0-9]+: running CQE recovery$' RECOVERED= SPARED=0
+spare() { # the disk's recoveries that this window may live with are taken out of KNEW, and told
+  local t
+  t=$(grep -E "$RECOVERY" <<< "$KNEW" | sed -n 's/^\[ *\([0-9.]*\)\].*/\1/p' | tr '\n' ' ')
+  [ -n "$t" ] || return 0
+  RECOVERED+=$t                         # their time stamps, all of this window
+  SPARED=$(wc -w <<< "$RECOVERED")
+  if [ "$SPARED" -gt "$SPARE" ]; then WHY="the disk has had $SPARED errors in this window, it may live with $SPARE"; CODE=3; return; fi
+  if ! awk -v k="${SPARE_FAST:-$SPARE}" '{ for (i = k + 1; i <= NF; i++) if ($i - $(i - k) <= 10) exit 1 }' <<< "$RECOVERED"; then
+    WHY="the disk has had more than $SPARE_FAST errors within 10 s"; CODE=3; return
+  fi
+  KNEW=$(grep -v -E "$RECOVERY" <<< "$KNEW")
+  say "the disk has got over an error by itself: $SPARED of the $SPARE that this window may live with"
+}
+OTHERS= WORN_AT= WORN_SINCE=0 WORN0= WORN_MB=0
+worn_look() { # the disk with known errors: anything but wrong CRCs of commands, a request that does not end, too much read
+  [ -n "$WORN" ] || return 0
+  local MMC=$WORN_MMC HZ CRC ERRS o a=()
+  mmc_state
+  [ -n "$ERRS" ] || { WHY="the errors of $MMC cannot be read"; CODE=3; return; }
+  o=$((ERRS - CRC)); OTHERS=${OTHERS:-$o}
+  [ $o = "$OTHERS" ] || { WHY="$MMC has counted $((o - OTHERS)) errors of another kind than wrong CRCs of commands"; CODE=3; return; }
+  { read -r -a a < "$SYS/class/block/$WORN/stat"; } 2>/dev/null
+  [ ${#a[@]} -ge 9 ] || { WHY="the counts of $WORN cannot be read"; CODE=3; return; }
+  if [ "${a[8]}" -gt 0 ] && [ "${a[0]} ${a[4]}" = "$WORN_AT" ]; then  # requests in the disk, and none has ended
+    [ $((SECONDS - WORN_SINCE)) -ge 5 ] && { WHY="no request to $WORN has ended for $((SECONDS - WORN_SINCE)) s"; CODE=3; return; }
+  else
+    WORN_AT="${a[0]} ${a[4]}" WORN_SINCE=$SECONDS
+  fi
+  WORN0=${WORN0:-${a[2]}} WORN_MB=$(((a[2] - WORN0) * 512 / 1000000))
+  if [ "${WORN_MAX:-0}" -gt 0 ] && [ $WORN_MB -gt "$WORN_MAX" ]; then WHY="$WORN_MB MB read from $WORN, $WORN_MAX at most in this window"; CODE=3; return; fi
+  if grep -q -E '^[^ ]+ / [^ ]+ ro[, ]' "$PROC/mounts" 2>/dev/null; then WHY="the root is mounted read-only"; CODE=3; fi
+}
+worn_says() { # NAME: into the log
+  [ -n "$WORN" ] || return 0
+  worn_look; say "$1: $WORN_MB MB read from $WORN in this window, $SPARED errors that it has got over"
+  mmc_says "$WORN_MMC"
+}
 look() { # one look of the guards; WHY and CODE when the step has to end; $1: also at the kernel's log
   temps
   if [ -z "$SOC" ]; then WHY="the SoC's sensor cannot be read"; CODE=6; return; fi
@@ -63,9 +106,11 @@ look() { # one look of the guards; WHY and CODE when the step has to end; $1: al
   if [ "$AVAIL" -lt $FLOOR ]; then WHY="MemAvailable $AVAIL MiB, below $FLOOR MiB"; CODE=5; return; fi
   [ -n "$1" ] || return
   klog || { WHY="dmesg cannot be read"; CODE=3; return; }
+  if [ "${SPARE:-0}" -gt 0 ]; then spare; [ -n "$WHY" ] && return; fi
   local b; b=$(kbad)
   [ -n "$b" ] && { WHY="the kernel's log: $(head -n 1 <<< "$b")"; CODE=3; return; }
   mmc_look; [ -n "$WHY" ] && return
+  worn_look; [ -n "$WHY" ] && return
   [ -n "$ALSO" ] && $ALSO
 }
 watch_board() { # on the second board: a line every 2 s, until nobody reads them or a guard has something to say
@@ -151,6 +196,24 @@ net_off() { # by $OUT/net, so that keeper can do it too
   say "$d is gone, and the connection with it"
 }
 
+# Swap for one window, in a file that is there already and whose contents are not needed any more: ahead of any other swap.
+swapped() { awk -v f="$1" '$1 == f { n = 1 } END { exit !n }' "$PROC/swaps" 2>/dev/null; }     # FILE: is it in use as swap?
+swap_on() { # FILE
+  [ -f "$1" ] && ! swapped "$1" || quit 2 "$1 is no file or is swap already: not started"
+  chmod 600 "$1" && mkswap "$1" > "$OUT/swap.txt" 2>&1 || quit 1 "mkswap $1: $(tail -n 1 "$OUT/swap.txt")"
+  echo "$1" > "$OUT/swap"
+  swapon -p 100 "$1" >> "$OUT/swap.txt" 2>&1; swapped "$1" || quit 1 "swapon $1: $(tail -n 1 "$OUT/swap.txt")"
+  say "$1 is swap from here on: $(awk -v f="$1" '$1 == f { print $3 " kB, priority " $5 }' "$PROC/swaps")"
+}
+swap_off() { # by $OUT/swap, so that keeper can do it too
+  local f
+  [ -e "$OUT/swap" ] || return 0
+  read -r f < "$OUT/swap"
+  swapped "$f" && { say "$f: $(awk -v f="$f" '$1 == f { print $4 }' "$PROC/swaps") kB of it are in use"; swapoff "$f" >> "$OUT/swap.txt" 2>&1; }
+  if swapped "$f"; then say "$f IS STILL SWAP: swapoff $f"; return 1; fi
+  rm -f "$OUT/swap"; say "$f is no swap any more"
+}
+
 kill_step() { # SIGNAL: to the programs of the step's scope, which this script has started, else to PID alone
   local p
   if [ -n "$CG" ] && [ -r "$CG/cgroup.procs" ]; then for p in $(cat "$CG/cgroup.procs" 2>/dev/null); do kill "-$1" "$p" 2>/dev/null; done; fi
@@ -183,12 +246,17 @@ mmc_state() { # HZ = its clock, CRC = the wrong CRCs of commands, ERRS = all err
   HZ=$(awk '$1 == "clock:" { print $2; exit }' "$SYS/kernel/debug/$MMC/ios" 2>/dev/null)
   read -r CRC ERRS < <(awk -F: '/^#/ { n += $2; k++ } /Command CRC/ { c = $2 + 0 } END { if (k) print c + 0, n }' "$SYS/kernel/debug/$MMC/err_stats" 2>/dev/null)
 }
+mmc_says() { # MMC: its clock and errors, into the log; no reason to end anything
+  local MMC=$1 HZ CRC ERRS; mmc_state
+  say "$1 at ${HZ:-unknown} Hz, wrong CRCs of commands since the boot ${CRC:-unknown}, all errors ${ERRS:-unknown}"
+}
 mmc_look() { # WHY and CODE when the clock is another one or an error has been added since the window's start
   [ -n "$MMC" ] || return 0
   mmc_state
   if [ "$HZ" != "$CLOCK" ]; then WHY="the clock of $MMC is ${HZ:-unknown} Hz, not $CLOCK"; CODE=8; return 0; fi
   [ -n "$ERRS" ] || { WHY="the errors of $MMC cannot be read"; CODE=3; return 0; }
   ERR0=${ERR0:-$ERRS}
+  [ -n "$WORN" ] && return 0            # (worn_look has its own limits for them)
   [ "$ERRS" = "$ERR0" ] || { WHY="$MMC has counted $((ERRS - ERR0)) more errors"; CODE=3; }
 }
 mmc_told() { # what the log says of them
@@ -231,6 +299,7 @@ slept() { # MS: what the log says of the controller's sleep since its count was 
 step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; the script ends when a guard does
   local name=$1 limit=$2 mib=$3 cpus=$4 t0 n=0 d r w s= cg z0; shift 4
   local -A r0 w0
+  local swap=(-p MemorySwapMax="${SWAP_MIB:-0}M"); [ "${SWAP_MIB:-0}" -gt 0 ] && swap+=(-p MemoryZSwapMax=0)
   look all
   [ -n "$WHY" ] && quit $CODE "STOP before $name: $WHY"
   t0=$SECONDS
@@ -246,7 +315,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   for d in $DISKS; do read -r "r0[$d]" "w0[$d]" < <(sectors "$d"); done
   z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
-  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" -p MemorySwapMax=0 \
+  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" "${swap[@]}" \
     -p RuntimeMaxSec=$((limit + 10)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
   PID=$!
   local end=$((SECONDS + limit))
@@ -256,7 +325,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
     if [ $n = 1 ]; then                 # is the limit of the scope in force?
       cg=$(sed -n 's/^0:://p' "/proc/$PID/cgroup" 2>/dev/null)
       case $cg in *"${0##*/}-$name-$$"*) CG=/sys/fs/cgroup$cg;; esac
-      say "$name: PID $PID, memory.max $(rd "$CG/memory.max"), memory.swap.max $(rd "$CG/memory.swap.max")"
+      say "$name: PID $PID, memory.max $(rd "$CG/memory.max"), memory.swap.max $(rd "$CG/memory.swap.max")${SWAP:+, memory.zswap.max $(rd "$CG/memory.zswap.max")}"
       echo "$PID $CG" > "$OUT/step.pid"
     fi
     if [ -n "$WHY" ]; then
@@ -303,6 +372,7 @@ the_end() {
   stop_step
   drop || rc=1
   as_it_was || rc=1
+  swap_off || rc=1
   net_off || rc=1
   if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
     kill "$WATCH" 2>/dev/null
@@ -334,6 +404,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
     if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
   done < "$OUT/made"
   as_it_was
+  swap_off
   net_off
 }
 

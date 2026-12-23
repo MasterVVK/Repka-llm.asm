@@ -38,9 +38,10 @@ class Board:                                    # its sensors, memory and kernel
     def mem(self, mib): self.put("proc/meminfo", f"MemTotal: 16000000 kB\nMemFree: 1 kB\nMemAvailable:   {mib * 1024} kB\n")
     def sectors(self, n, w): self.put(f"sys/class/block/{n}/stat", f"1 0 1000 0 1 0 {w} 0 0 0 0\n")
     def klines(self, s): self.put("dmesg", OLD + s)
-    def mmc(self, hz, crc):                         # the eMMC in debugfs, as Linux 6.1 prints it
+    def stat(self, n, reads=1, read=1000, writes=1, wrote=1000, waiting=0): self.put(f"sys/class/block/{n}/stat", f"{reads} 0 {read} 0 {writes} 0 {wrote} 0 {waiting} 0 0\n")
+    def mmc(self, hz, crc, data=0):                 # the eMMC in debugfs, as Linux 6.1 prints it
         self.put("sys/kernel/debug/mmc0/ios", f"clock:\t\t{hz} Hz\nactual clock:\t{hz} Hz\nvdd:\t\t18 (3.0 ~ 3.1 V)\n")
-        self.put("sys/kernel/debug/mmc0/err_stats", f"# Command Timeout Occurred:\t 8\n# Command CRC Errors Occurred:\t {crc}\n# Data Timeout Occurred:\t 0\n# Data CRC Errors Occurred:\t 0\n"
+        self.put("sys/kernel/debug/mmc0/err_stats", f"# Command Timeout Occurred:\t 8\n# Command CRC Errors Occurred:\t {crc}\n# Data Timeout Occurred:\t 0\n# Data CRC Errors Occurred:\t {data}\n"
                  "# CMDQ RED Errors:\t 0\n# Unexpected IRQ errors:\t 0\n")
         self.put("sys/kernel/debug/clk/cclk_emmc/clk_rate", f"{hz * 99 // 100}\n")
     def control(self):
