@@ -1677,6 +1677,7 @@ q35_prefill:
         add     x3, x3, x25, lsl #4
         mov     x4, #1
         bl      q4_pf_mix
+        bl      xg_gates                        // (kept for --xs-guess)
         MPROF   12
         mov     x0, x24                         // the router's logits of the
         mov     x1, x25                         // pass to the GPU (gpux.s)
@@ -1695,8 +1696,6 @@ q35_prefill:
         bl      tp_for
 15:     ldr     x0, [sp, #QF_START]             // --xs: its experts that are not in
         bl      xs_early                        // memory, read from now on (xstore.s)
-        ldr     x0, [sp, #QF_START]
-        bl      xg_after                        // (--xs-guess: the next layer's)
         MPROF   21
         ADR_L   x0, sh_in_item                  // the shared expert of the pass
         mov     x1, x26

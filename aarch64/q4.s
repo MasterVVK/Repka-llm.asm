@@ -72,16 +72,6 @@
         str     x10, [x9]
         .endm
 
-        .macro  SIGMOID x, out          // out = sigmoid(x) (v1-v6, EXP_CONSTS in v20-v31)
-        fabs    v1.4s, \x\().4s
-        fneg    v1.4s, v1.4s
-        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|x|)
-        cmlt    \out\().4s, \x\().4s, #0
-        bsl     \out\().16b, v1.16b, v30.16b    // x < 0 ? e : 1
-        fadd    v1.4s, v1.4s, v30.4s
-        fdiv    \out\().4s, \out\().4s, v1.4s
-        .endm
-
 // uint32 q4_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
 // the fields of an .asmbin v7 after q35_validate: HC streams, the low rank a
 // multiple of 32 up to 256, every layer's two mixers and the final one (and

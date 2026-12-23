@@ -625,6 +625,16 @@
         .endr
         .endm
 
+        .macro  SIGMOID x, out          // out = sigmoid(x) (v1-v6, EXP_CONSTS in v20-v31)
+        fabs    v1.4s, \x\().4s
+        fneg    v1.4s, v1.4s
+        EXP1    v1, v2, v3, v4, v5, v6          // e = exp(-|x|)
+        cmlt    \out\().4s, \x\().4s, #0
+        bsl     \out\().16b, v1.16b, v30.16b    // x < 0 ? e : 1
+        fadd    v1.4s, v1.4s, v30.4s
+        fdiv    \out\().4s, \out\().4s, v1.4s
+        .endm
+
 // aq_st (attnpass.s): the attention of a pass of --mtp-spec
         .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
         .equ AQ_NW,     8               // words of 16 of them

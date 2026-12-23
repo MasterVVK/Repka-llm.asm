@@ -558,6 +558,7 @@ moe_few:
         str     xzr, [x24, #MF_ASK]
         add     x10, x20, #1
         cmp     x9, x10
+        ccmp    x3, #0, #0, eq                  // (never for another ask)
         b.ne    91f
         ldr     x23, [x19, #CTX_MOE_TAB]
         add     x23, x23, x20, lsl #5
