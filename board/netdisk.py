@@ -324,8 +324,10 @@ class Disk:
     # --- FUSE ---------------------------------------------------------------------------------------------------
     def mount(self):
         a, b = socket.socketpair()
-        subprocess.run(["fusermount3", "-o", f"ro,nosuid,nodev,noatime,max_read={MAX_READ},fsname=netdisk", "--", self.dir], check=True,
-                       env=dict(os.environ, _FUSE_COMMFD=str(a.fileno())), pass_fds=[a.fileno()])
+        r = subprocess.run(["fusermount3", "-o", f"ro,nosuid,nodev,noatime,max_read={MAX_READ},fsname=netdisk", "--", self.dir],
+                           env=dict(os.environ, _FUSE_COMMFD=str(a.fileno())), pass_fds=[a.fileno()], stderr=subprocess.PIPE, text=True)
+        if r.returncode:                        # (AppArmor's profile of fusermount3 allows /root, /mnt, /media, /tmp, /run/user)
+            raise Broken(f"{self.dir} cannot be mounted: {r.stderr.strip()}")
         _, extra, _, _ = b.recvmsg(1, socket.CMSG_LEN(4))
         self.fuse, = struct.unpack("i", extra[0][2][:4])
         a.close()

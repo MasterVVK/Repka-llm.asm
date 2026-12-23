@@ -112,12 +112,16 @@ net_mounted() { grep -q -F " $NET fuse" /proc/mounts; }
 net_on() { # ARGS...: files of the second board in the directory NET, by netdisk.py ARGS, until the window's end
   local i l
   mkdir -p "$NET" && [ -z "$(ls -A "$NET" 2>&1)" ] && ! net_mounted || quit 2 "$NET is not an empty directory: not started"
+  : > "$OUT/net.txt"
   taskset -c "${NET_CPUS:-0-3}" systemd-run --scope --quiet --collect --unit="${0##*/}-net-$$" -p MemoryMax=300M -p MemorySwapMax=0 \
     env SSH="$SSH" SRC="$SRC" NETDISK_LIMIT="${NETDISK_LIMIT:-10}" python3 -I netdisk.py "$NET" "$@" > "$OUT/net.txt" 2>&1 < /dev/null &
   NETPID=$!
   echo "$NETPID $NET" > "$OUT/net"
   for ((i = 0; i < 240; i++)); do grep -q -E '^(OK|BAD) ' "$OUT/net.txt" && break; kill -0 $NETPID 2>/dev/null || break; sleep 0.25; done
-  l=$(grep -m 1 '^OK ' "$OUT/net.txt") && net_mounted || quit 8 "the files of $SRC: $(tail -n 1 "$OUT/net.txt"): not started"
+  if ! l=$(grep -m 1 '^OK ' "$OUT/net.txt") || ! net_mounted; then
+    klog; l=$(grep -m 1 'apparmor="DENIED".*fusermount3' <<< "$KNEW")   # (every new line of the kernel is in the log now)
+    quit 8 "the files of $SRC: $(tail -n 1 "$OUT/net.txt")${l:+; the kernel: $l}: not started"
+  fi
   say "the files of $SRC are there: ${l#OK }"
 }
 net_look() { # does it still bring them?

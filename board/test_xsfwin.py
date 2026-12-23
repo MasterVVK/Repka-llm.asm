@@ -153,6 +153,11 @@ def net_killed(c): c.net(rate=60); c.during(c.kill, 2, "plain"); time.sleep(3); 
 @case
 def net_refused(c): c.net(); c.a.put("../b/refuse", ""); c.start(); return c.finish(8, ["root@model: Host key verification failed.: not started"])
 @case
+def net_denied(c):                              # as AppArmor does it for a place that is not in fusermount3's profile
+    no = 'audit: type=1400 audit(1.1:2): apparmor="DENIED" operation="mount" info="failed mntpnt match" error=-13 profile="fusermount3" name="/seen/"'
+    c.net(); c.a.exe("fusermount3", f"echo '[  200.000000] {no}' >> {c.a.d}/dmesg; echo 'fusermount3: mount failed: Permission denied' >&2; exit 1"); c.start()
+    return c.finish(8, ["the files of root@model: BAD .*seen cannot be mounted: fusermount3: mount failed: Permission denied; the kernel: .*" + re.escape(no) + ": not started", "seen is gone"])
+@case
 def net_no_model(c): c.net(); c.what["NETARGS"] = c.what["NETARGS"].replace(MODEL, "/nowhere/m.asmbin"); c.start(); return c.finish(8, ["the files of root@model: BAD the connection has ended: not started"])
 @case
 def net_in_use(c): c.net(); os.makedirs(c.mnt); open(c.mnt + "/mine", "w").write("x"); c.start(); bad = c.finish(2, ["is not an empty directory: not started"]); return [b for b in bad if "still there" not in b] + ([] if os.path.exists(c.mnt + "/mine") else ["it was touched"])
