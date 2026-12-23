@@ -166,11 +166,15 @@ def swap(c):
     c.a.exe("mkswap", 'printf SWAPSPACE2 > "$1"; echo made')
     c.a.exe("swapon", f'[ "$1 $2" = "-p 100" ] && echo "$3 file 8 4 100" >> {c.swaps}')
     c.a.exe("swapoff", f'grep -v "^$1 " {c.swaps} > {c.swaps}.new; mv {c.swaps}.new {c.swaps}')
+    # (the systemd of this host may be older than MemoryZSwapMax: it only has to be asked for)
+    os.rename(c.a.d + "/bin/systemd-run", c.a.d + "/bin/systemd-run.user")
+    c.a.exe("systemd-run", f'a=(); while [ $# -gt 0 ]; do if [ "$1 $2" = "-p MemoryZSwapMax=0" ]; then echo asked > {c.d}/zswap; shift 2; '
+        f'else a+=("$1"); shift; fi; done; exec {c.a.d}/bin/systemd-run.user "${{a[@]}}"')
     c.what.update(SWAP=c.sw, SWAP_MIB=300, XSMEM=600, KEEP=11)
 OFF = ["xs0.old is swap from here on: 8 kB, priority 100", "xs0.old: 4 kB of it are in use", "xs0.old is no swap any more"]
 def off(c): return [] if open(c.swaps).read().count("\n") == 2 and "xs0.old" not in open(c.swaps).read() else ["the swap is still on: " + open(c.swaps).read()]
 @case
-def swap_ok(c): swap(c); c.start(); return c.finish(0, OFF + ["plain: PID [0-9]+, memory.max 2097152000, memory.swap.max 314572800", "every answer is that of"]) + off(c)
+def swap_ok(c): swap(c); c.start(); return c.finish(0, OFF + ["plain: PID [0-9]+, memory.max 2097152000, memory.swap.max 314572800, memory.zswap.max (0|n/a)", "every answer is that of"]) + off(c) + ([] if os.path.exists(c.d + "/zswap") else ["zswap is not kept out"])
 @case
 def swap_term(c): swap(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 2, "plain"); return c.finish(143, OFF + ["stopped by TERM"]) + off(c)
 @case

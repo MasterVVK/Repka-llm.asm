@@ -10,7 +10,8 @@
 # For a window that has to read a disk with known errors: WORN and WORN_MMC (the disk, mmcblk0, and its controller, mmc0),
 # WORN_MAX (MB that may be read from it), SPARE and SPARE_FAST (how many "running CQE recovery" the window may live with, in
 # all and within 10 s; the kernel gets over them by itself). Without them the first new line of a disk ends the window.
-# SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap.
+# SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap; its pages go to the disk
+# itself, not into zswap, which would first try to compress them in memory.
 # stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
 # 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
@@ -298,6 +299,7 @@ slept() { # MS: what the log says of the controller's sleep since its count was 
 step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; the script ends when a guard does
   local name=$1 limit=$2 mib=$3 cpus=$4 t0 n=0 d r w s= cg z0; shift 4
   local -A r0 w0
+  local swap=(-p MemorySwapMax="${SWAP_MIB:-0}M"); [ "${SWAP_MIB:-0}" -gt 0 ] && swap+=(-p MemoryZSwapMax=0)
   look all
   [ -n "$WHY" ] && quit $CODE "STOP before $name: $WHY"
   t0=$SECONDS
@@ -313,7 +315,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   for d in $DISKS; do read -r "r0[$d]" "w0[$d]" < <(sectors "$d"); done
   z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
-  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" -p MemorySwapMax="${SWAP_MIB:-0}M" \
+  taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" "${swap[@]}" \
     -p RuntimeMaxSec=$((limit + 10)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
   PID=$!
   local end=$((SECONDS + limit))
@@ -323,7 +325,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
     if [ $n = 1 ]; then                 # is the limit of the scope in force?
       cg=$(sed -n 's/^0:://p' "/proc/$PID/cgroup" 2>/dev/null)
       case $cg in *"${0##*/}-$name-$$"*) CG=/sys/fs/cgroup$cg;; esac
-      say "$name: PID $PID, memory.max $(rd "$CG/memory.max"), memory.swap.max $(rd "$CG/memory.swap.max")"
+      say "$name: PID $PID, memory.max $(rd "$CG/memory.max"), memory.swap.max $(rd "$CG/memory.swap.max")${SWAP:+, memory.zswap.max $(rd "$CG/memory.zswap.max")}"
       echo "$PID $CG" > "$OUT/step.pid"
     fi
     if [ -n "$WHY" ]; then
