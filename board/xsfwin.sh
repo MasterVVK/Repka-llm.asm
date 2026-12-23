@@ -8,7 +8,8 @@
 #                     Without XS0 the model is DENSE alone, all of it in memory
 #   PLE               the n-gram table; nothing: the model has none
 #   RUNS=(NAME ...)   the runs, one after another; run_NAME=(...) the options that only this run has; cpus_NAME: its CPUs
-#                     in place of the four A76 (with --npu all eight: the A55 get the weights ready for it)
+#                     in place of the four A76 (with --npu all eight: the A55 get the weights ready for it); engine_NAME:
+#                     another build of the engine for this run, a file beside this script
 #   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
@@ -66,7 +67,7 @@ traps
 say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
 if [ -n "$TALK" ]; then ASKING="chat.py chat.html serve.py"; else ASKING="ask.py $ASK"; fi
-for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; done
+for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; more=engine_$r; ASKING+=" ${!more#./}"; done
 as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
@@ -142,14 +143,15 @@ for r in "${RUNS[@]}"; do
   fi
   BEFORE=$r
   mask=cpus_$r; mask=${!mask:-$A76} opts=(-t $THREADS)
+  bin=engine_$r; bin=${!bin:-$ENGINE}
   [ -n "$XS0" ] && opts+=(--xs "$XS0" --xs2 "$XS1" --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55")
   opts+=("${more[@]}")
   if [ -n "$TALK" ]; then
     DONE="12[45]"                       # timeout's, when the time is over: 124 from GNU, 125 from uutils (Ubuntu 25.10)
-    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$ENGINE" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
+    run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$bin" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
-    run=(env ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$ENGINE" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
+    run=(env ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$bin" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
   fi
   began=$SECONDS mem=mem_$r
   if [ -n "$ROOM" ]; then

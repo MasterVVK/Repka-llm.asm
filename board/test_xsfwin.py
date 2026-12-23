@@ -101,6 +101,21 @@ def in_memory(c):                               # no store of experts: the whole
     bad = c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
     return bad + (["experts were read from a file"] if "experts: read" in c.text() else [])
 @case
+def other_engine(c):                            # one run with another build
+    shutil.copy(c.pkg + "/asm-llm-xs", c.pkg + "/asm-llm-old"); open(c.pkg + "/asm-llm-old", "a").write("# older\n")
+    c.names = NAMES + ["asm-llm-old"]; c.what["engine_one"] = "./asm-llm-old"; seen = []
+    def look():
+        for _ in range(200):
+            for d in os.listdir("/proc"):
+                try: a = open(f"/proc/{d}/cmdline", "rb").read().split(b"\0")
+                except (OSError, ValueError): continue
+                if b"./asm-llm-old" in a and any(c.pkg.encode() in x for x in a): seen.append(d); return
+            time.sleep(0.2)
+    c.during(look, 1, "one")
+    return c.finish(0, ["md5 of .* asm-llm-old .*as in", "one: ask: .* 2 of 2 as they", "every answer is that of"]) + ([] if seen else ["the other build was not run"])
+@case
+def other_engine_unlisted(c): shutil.copy(c.pkg + "/asm-llm-xs", c.pkg + "/asm-llm-old"); c.what["engine_one"] = "./asm-llm-old"; c.start(); return c.finish(2, ["md5 of asm-llm-old: [0-9a-f]+, md5sums.txt has none"])
+@case
 def room(c):                                    # enough is free after each load, and one run may take more than the other
     c.what.update(ROOM=12000, WAIT=1, mem_one=1900); c.start()
     return c.finish(0, ["plain: PID [0-9]+, memory.max 2097152000", "one: PID [0-9]+, memory.max 1992294400", "ask: 12000 MiB of memory are free 1 s later, 12000 have to be", "one: ask: .* 2 of 2 as they", "every answer is that of"])
