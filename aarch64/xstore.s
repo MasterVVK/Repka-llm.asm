@@ -68,6 +68,9 @@
         .equ XS_NMAX,   512                     // experts named at once, at most
         .equ XS_WIN,    32                      // a prompt's experts read ahead, at most
         .equ XS_PMIN,   16                      // tokens of a pass that is a prompt's (XS_LIM)
+        .if     XS_PMIN <= MOE_SMALL
+        .error  "xs_early: moe_layer_batch resets mr_npu only for more than MOE_SMALL tokens"
+        .endif
         .equ XS_HUGE,   (2 << 20)
         .equ MAP_HUGETLB, 0x40000
         .equ O_DIRECT,  0x10000
@@ -1822,7 +1825,8 @@ xs_run:
 // moe_layer_batch how many tokens have them, as after a pass on the NPU. The
 // slots are taken from the layers behind this one, which the prompt needs no
 // more; when these have none left, xs_pass_open reads the others as if there
-// were no xs_early. Nothing to do on the first layer and for a few tokens.
+// were no xs_early. Nothing to do on the first layer and for a few tokens. (The
+// GPU's router jobs do not come here: --gpu is refused with a store.)
 // Keeps x19-x29; without a store all but x9, x10.
 xs_early:
         ADR_L   x9, xs_st
@@ -1909,8 +1913,8 @@ xs_early:
         b.lo    6b
         add     x25, x25, #1
         b       5b
-8:      mov     x21, #-1                        // no slot: no more of this layer
-9:      str     x21, [x19, #XS_ET]
+8:      mov     x25, #-1                        // no slot: no more of this layer
+9:      str     x25, [x19, #XS_ET]
         ldp     x27, x28, [sp, #80]
         ldp     x25, x26, [sp, #64]
         ldp     x23, x24, [sp, #48]
