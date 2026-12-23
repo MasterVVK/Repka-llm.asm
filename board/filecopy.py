@@ -102,21 +102,26 @@ def recv(files, where):
         part = os.path.join(where, name + ".part")
         fd, h = direct(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL), hashlib.new(algorithm)
         os.posix_fallocate(fd, 0, -(-size // PAGE) * PAGE)
+        stream = disk = slow = 0.0              # seconds: which of the two holds the copy up
         for at in range(0, size, BLOCK):
-            want, got = min(BLOCK, size - at), 0
+            want, got, t = min(BLOCK, size - at), 0, time.monotonic()
             while got < want:
                 k = sys.stdin.buffer.readinto(view[got:want])
                 if not k:
                     die(f"{name}: the stream ends at {at + got} of {size}")
                 got += k
+            stream += time.monotonic() - t
             h.update(view[:want])
             whole = -(-want // PAGE) * PAGE
             view[want:whole] = bytes(whole - want)
+            t = time.monotonic()
             if os.pwrite(fd, view[:whole], at) != whole:
                 die(f"{part}: a short write at {at}")
+            disk, slow = disk + time.monotonic() - t, max(slow, time.monotonic() - t)
             if time.monotonic() - told >= 5:
                 told = time.monotonic()
-                print(f"{name}: {(at + want) / 1e6:.0f} of {size / 1e6:.0f} MB", flush=True)
+                print(f"{name}: {(at + want) / 1e6:.0f} of {size / 1e6:.0f} MB; waited {stream:.0f} s for the stream, {disk:.0f} s for the disk, "
+                      f"{slow * 1e3:.0f} ms for the slowest write", flush=True)
         os.ftruncate(fd, size)
         os.fsync(fd)
         os.close(fd)
