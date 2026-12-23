@@ -4,11 +4,13 @@
 #
 # Set by the script: OUT (its directory of results), LOG, WINDOW (s), and may be set: T_START, T_STOP, COOL_MAX (C, C, s),
 # FLOOR (MiB of MemAvailable that have to stay), DISKS (block devices whose sectors a step reports), ALSO (a function
-# that sets WHY and CODE too, called with every look), WATCH (the PID of a connection, ended with the window), DROPPED
+# that sets WHY and CODE too, called with every look), SRC and SRC_FLOOR (a second board, user@address, and the least
+# MemAvailable there, MiB), NET (a directory of netdisk.py, files of the second board), DROPPED
 # (what the log says of a file that is removed), MMC and CLOCK (an mmc controller, mmc0, and the clock in Hz it has to keep).
 # stay_awake is the only thing here that changes a setting of the board, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
-# 6 temperature, 7 time, 8 the disk's clock, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
+ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
 PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH=
@@ -75,6 +77,74 @@ watch_board() { # on the second board: a line every 2 s, until nobody reads them
     echo "OK SoC $SOC C, hottest $HOT C, MemAvailable $AVAIL MiB" || return
     sleep 2
   done
+}
+
+# --- the second board, SRC: with ssh, an agent for the first seconds and the package's known_hosts -------------------
+SEEN=0 SEEN_AT=0 NETPID=
+ssh_way() {
+  SSH="ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HERE/known_hosts -o GlobalKnownHostsFile=/dev/null"
+  SSH="$SSH -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ForwardAgent=no -o ControlPath=none"
+  SSH="$SSH -c aes128-gcm@openssh.com"
+}
+source_start() { # a connection that only looks: its sensors, memory and kernel lines
+  local i l
+  : > "$OUT/source.txt"
+  { cat guard.sh; echo "FLOOR=${SRC_FLOOR:-512}; watch_board"; } | $SSH "$SRC" 'exec bash -s' >> "$OUT/source.txt" 2>&1 &
+  WATCH=$!
+  for ((i = 0; i < 60; i++)); do [ -s "$OUT/source.txt" ] && break; kill -0 $WATCH 2>/dev/null || break; sleep 0.25; done
+  l=$(tail -n 1 "$OUT/source.txt")
+  case $l in "OK "*) say "$SRC: ${l#OK }";; *) quit 8 "$SRC: ${l:-no answer}: not started";; esac
+  SEEN_AT=$SECONDS
+}
+source_look() { # with every full look of the guards: the last word of the other board
+  local l n up=1
+  [ -n "$WATCH" ] || return 0
+  kill -0 "$WATCH" 2>/dev/null || up=   # (first: its last word, if it has ended, is there by then)
+  l=$(tail -n 1 "$OUT/source.txt" 2>/dev/null); n=$(stat -c %s "$OUT/source.txt" 2>/dev/null)
+  case $l in
+    "BAD "*) WHY="$SRC: ${l#BAD }"; CODE=3; return;;
+  esac
+  if [ -z "$up" ]; then WHY="the connection to $SRC has ended: $l"; CODE=8; return; fi
+  if [ "$n" != "$SEEN" ]; then SEEN=$n SEEN_AT=$SECONDS
+  elif [ $((SECONDS - SEEN_AT)) -ge 12 ]; then WHY="no word from $SRC for 12 s"; CODE=8; return; fi
+}
+net_mounted() { grep -q -F " $NET fuse" /proc/mounts; }
+net_on() { # ARGS...: files of the second board in the directory NET, by netdisk.py ARGS, until the window's end
+  local i l
+  mkdir -p "$NET" && [ -z "$(ls -A "$NET" 2>&1)" ] && ! net_mounted || quit 2 "$NET is not an empty directory: not started"
+  taskset -c "${NET_CPUS:-0-3}" systemd-run --scope --quiet --collect --unit="${0##*/}-net-$$" -p MemoryMax=300M -p MemorySwapMax=0 \
+    env SSH="$SSH" SRC="$SRC" NETDISK_LIMIT="${NETDISK_LIMIT:-10}" python3 -I netdisk.py "$NET" "$@" > "$OUT/net.txt" 2>&1 < /dev/null &
+  NETPID=$!
+  echo "$NETPID $NET" > "$OUT/net"
+  for ((i = 0; i < 240; i++)); do grep -q -E '^(OK|BAD) ' "$OUT/net.txt" && break; kill -0 $NETPID 2>/dev/null || break; sleep 0.25; done
+  l=$(grep -m 1 '^OK ' "$OUT/net.txt") && net_mounted || quit 8 "the files of $SRC: $(tail -n 1 "$OUT/net.txt"): not started"
+  say "the files of $SRC are there: ${l#OK }"
+}
+net_look() { # does it still bring them?
+  local l
+  [ -n "$NETPID" ] || return 0
+  if l=$(grep -m 1 '^BAD ' "$OUT/net.txt"); then WHY="the files of $SRC: ${l#BAD }"; CODE=8
+  elif ! kill -0 "$NETPID" 2>/dev/null; then WHY="the files of $SRC: netdisk.py has ended: $(tail -n 1 "$OUT/net.txt")"; CODE=8; fi
+}
+net_told() { # NAME: into the log: what has been read since the last time
+  local n
+  [ -n "$NETPID" ] || return 0
+  n=$(wc -l < "$OUT/net.txt"); kill -USR1 "$NETPID" 2>/dev/null; sleep 1
+  tail -n +$((n + 1)) "$OUT/net.txt" | while read -r l; do say "$1: from $SRC: $l"; done
+}
+net_off() { # by $OUT/net, so that keeper can do it too
+  local p d i
+  [ -e "$OUT/net" ] || return 0
+  read -r p d < "$OUT/net"
+  kill "$p" 2>/dev/null
+  for ((i = 0; i < 25; i++)); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+  kill -KILL "$p" 2>/dev/null           # (its end breaks the connection to the kernel: who reads there gets an error)
+  [ -n "$NETPID" ] && wait "$NETPID" 2>/dev/null
+  NET=$d
+  net_mounted && { umount -l "$d" 2>/dev/null || fusermount3 -u -z "$d" 2>/dev/null; }
+  if net_mounted; then say "$d IS STILL MOUNTED: umount -l $d"; return 1; fi
+  rmdir "$d" 2>/dev/null; rm -f "$OUT/net"; NETPID=
+  say "$d is gone, and the connection with it"
 }
 
 kill_step() { # SIGNAL: to the programs of the step's scope, which this script has started, else to PID alone
@@ -229,6 +299,7 @@ the_end() {
   stop_step
   drop || rc=1
   as_it_was || rc=1
+  net_off || rc=1
   if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
     kill "$WATCH" 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$WATCH" 2>/dev/null || break; sleep 0.2; done
@@ -259,6 +330,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
     if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
   done < "$OUT/made"
   as_it_was
+  net_off
 }
 
 # --- before anything is started ------------------------------------------------------

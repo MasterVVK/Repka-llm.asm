@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Runs xsfwin.sh here: the engine under QEMU on a small model, on a board of fakeboard.py; one case for each answer that
-is not right and each way to end early.
+is not right and each way to end early. The cases net_...: its files but xs0 come from another board (netdisk.py), which is
+this host with sensors of its own.
 
-  test_xsfwin.py WORK_DIR QEMU ENGINE PLE PREFIX REF.json [CASE...]
-      PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py)
+  test_xsfwin.py WORK_DIR QEMU ENGINE PLE PREFIX REF.json MODEL.asmbin RECIPE PLE.sums [CASE...]
+      PREFIX.dense.asmbin, .xs0, .xs1: the small model; REF.json: its prompts and answers (ask.py); RECIPE.xsr, .xs0:
+      MODEL's recipe and its first store; PLE.sums: netsums.py's of "table=PLE:4096"
 """
-import itertools, re, json, os, shutil, signal, sys, time
-from fakeboard import Window, run_all
+import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, zlib
+from fakeboard import Board, Window, run_all
 
-WORK, QEMU, ENGINE, PLE, PREFIX, REF = (os.path.abspath(p) for p in sys.argv[1:7])
-ONLY, HERE = sys.argv[7:], os.path.dirname(os.path.abspath(__file__))
+WORK, QEMU, ENGINE, PLE, PREFIX, REF, MODEL, RECIPE, SUMS = (os.path.abspath(p) for p in sys.argv[1:10])
+ONLY, HERE = sys.argv[10:], os.path.dirname(os.path.abspath(__file__))
 MMC = "[  200.000000] mmc0: running CQE recovery\n"
 NUMBER = itertools.count()
 NAMES = ["xsfwin.sh", "guard.sh", "ask.py", "window.conf", "ask.json", "asm-llm-xs"]
@@ -34,10 +36,44 @@ class Full(Window):
         cpu = 4 + 4 * (next(NUMBER) % (os.cpu_count() // 4 - 1))                 # four of its own for each case
         self.conf.update(MNT0="/optane", AWAKE="devices/platform/fe2e0000.mmc", ANSWERS=70, A76=f"{cpu}-{cpu + 3}")
 
+    more, names = (), NAMES
+
+    def trial(self, probe):                     # netwin.sh instead of the engine's window
+        self.net()
+        self.script, self.names, self.what["PROBE"] = "netwin.sh", ["netwin.sh", "guard.sh", "netprobe.py", "window.conf"], f"({probe})"
+        for f in ("netwin.sh", "netprobe.py"): shutil.copy(os.path.join(HERE, f), self.pkg)
+
+    def net(self, rate=2000, **what):           # the second disk is another board, b
+        self.b, self.mnt, self.more = Board(self.d + "/b"), self.d + "/seen", ("netdisk.py", "netserve.py", "m.xsr", "files.sums", "known_hosts")
+        for f in self.more[:2]: shutil.copy(os.path.join(HERE, f), self.pkg)
+        shutil.copy(RECIPE + ".xsr", self.pkg + "/m.xsr")
+        shutil.copy(SUMS, self.pkg + "/files.sums")
+        open(self.pkg + "/known_hosts", "w").write("none\n")
+        self.a.exe("ssh", f'''while [[ $1 == -* ]]; do case $1 in -o|-c) shift 2;; *) shift;; esac; done
+[ "$1" = root@model ] || exit 99; shift
+[ -e {self.b.d}/refuse ] && {{ echo "Host key verification failed." >&2; exit 255; }}
+export SYS={self.b.d}/sys PROC={self.b.d}/proc PATH={self.b.d}/bin:$PATH
+case "$*" in *netdisk.py*) echo $$ > {self.b.d}/files.pid;; *) echo $$ > {self.b.d}/watch.pid;; esac
+exec bash -c "$*"''')
+        m = self.mnt
+        self.what.update(MNT1="", SRC="root@model", NET=m, DENSE=m + "/m.dense", XS0=RECIPE + ".xs0", XS1=m + "/m.xs1", PLE=m + "/m.table", LOAD_RATE=rate, NETFILES='"' + " ".join(self.more) + '"',
+                         NETARGS=f"(--rate {rate} --recipe m.xsr --model {MODEL} --sums files.sums --file m.dense=dense --file m.xs1=xs1 --file m.table=table:{PLE})")
+        size = {f: os.path.getsize(p) for f, p in (("DENSE", RECIPE + ".dense.asmbin"), ("XS0", RECIPE + ".xs0"), ("XS1", RECIPE + ".xs1"), ("PLE", PLE))}
+        self.what["SIZES"] = '"' + " ".join(f"{n} {self.what[f]}" for f, n in size.items()) + '"'
+        self.what.update(what)
+        os.environ["NETDISK_NUMPY"] = os.path.join(HERE, "../scripts")
+
+    def pid(self, n): return int(open(f"{self.b.d}/{n}.pid").read())
+    def finish(self, code, needs, stays=False):
+        bad = super().finish(code, needs, stays)
+        if self.more and self.mnt in open("/proc/mounts").read(): bad.append("the directory is still mounted")
+        if self.more and os.path.exists(self.mnt): bad.append("the directory is still there")
+        return bad
+
     def start(self):
         open(self.pkg + "/window.conf", "w").write("".join(f"{k}={v}\n" for k, v in self.what.items()))
         json.dump(self.ref, open(self.pkg + "/ask.json", "w"))
-        self.sums(NAMES)
+        self.sums(self.names + list(self.more))
         super().start()
 
 
@@ -83,6 +119,67 @@ def no_file(c): c.what["SIZES"] = '"1 /nowhere/x"'; c.start(); return c.finish(2
 def other_size(c): c.what["SIZES"] = f'"5 {c.what["DENSE"]}"'; c.start(); return c.finish(2, ["dense.asmbin: [0-9]+, not 5 bytes: not started"])
 @case
 def no_memory(c): c.a.mem(3000); c.start(); return c.finish(5, ["STOP before plain: MemAvailable 3000 MiB, the step may take 2000"])
+@case
+def clock(c): c.what.update(MMC="mmc0", CLOCK=150000000); c.during(lambda: c.a.mmc(200000000, 11), 3, "plain"); return c.finish(8, ["mmc0: 150000000 Hz as it has to be", "STOP in plain: the clock of mmc0 is 200000000 Hz, not 150000000"])
+
+NET = ["root@model: SoC 50 C", "the files of root@model are there: .*m.dense [0-9]+, m.xs1 [0-9]+, m.table 11520258240", "the agent is not needed any more", "seen is gone, and the connection with it"]
+@case
+def net_ok(c):
+    c.net(); c.start()
+    return c.finish(0, NET + ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as", "plain: from root@model: m.dense: [0-9]+ reads, 2[67][0-9].* MB", "one: from root@model: m.xs1: ",
+                              "from root@model: m.table: [0-9]+ reads, .* half within", "every answer is that of"])
+@case
+def net_dies(c): c.net(rate=60); c.during(lambda: os.kill(c.pid("files"), signal.SIGKILL), 2, "plain"); return c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: the connection has ended"])
+@case
+def net_watch_dies(c): c.net(rate=60); c.during(lambda: os.kill(c.pid("watch"), signal.SIGKILL), 2, "plain"); return c.finish(8, NET + ["STOP in plain: the connection to root@model has ended"])
+@case
+def net_hangs(c):                               # nothing comes any more: an error for the engine, not a wait without an end
+    c.net(rate=60); c.conf["NETDISK_LIMIT"] = 3
+    pid = []
+    c.during(lambda: (pid.append(c.pid("files")), [os.kill(p, signal.SIGSTOP) for p in family(pid[0])]), 2, "plain")
+    bad = c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: no answer for 3 s"])
+    for p in family(pid[0]):
+        try: os.kill(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+    return [b for b in bad if "still running" not in b]
+@case
+def net_mmc_there(c): c.net(rate=60); c.during(lambda: c.b.klines(MMC), 2, "plain"); return c.finish(3, NET + ["STOP in plain: root@model: the kernel's log: .*CQE recovery"])
+@case
+def net_mmc_here(c): c.net(rate=60); c.during(lambda: c.a.klines(MMC), 2, "plain"); return c.finish(3, NET + ["STOP in plain: the kernel's log: .*CQE recovery"])
+@case
+def net_term(c): c.net(rate=60); c.during(lambda: c.p.send_signal(signal.SIGTERM), 2, "plain"); return c.finish(143, NET + ["stopped by TERM"])
+@case
+def net_killed(c): c.net(rate=60); c.during(c.kill, 2, "plain"); time.sleep(3); return c.finish(-9, NET)
+@case
+def net_refused(c): c.net(); c.a.put("../b/refuse", ""); c.start(); return c.finish(8, ["root@model: Host key verification failed.: not started"])
+@case
+def net_no_model(c): c.net(); c.what["NETARGS"] = c.what["NETARGS"].replace(MODEL, "/nowhere/m.asmbin"); c.start(); return c.finish(8, ["the files of root@model: BAD the connection has ended: not started"])
+@case
+def net_in_use(c): c.net(); os.makedirs(c.mnt); open(c.mnt + "/mine", "w").write("x"); c.start(); bad = c.finish(2, ["is not an empty directory: not started"]); return [b for b in bad if "still there" not in b] + ([] if os.path.exists(c.mnt + "/mine") else ["it was touched"])
+@case
+def net_wrong_byte(c):                          # a piece that is not the recipe's: the engine never sees it
+    c.net(rate=60)
+    r = bytearray(open(RECIPE + ".xsr", "rb").read())
+    n, at = struct.unpack_from("<I", r, 64)[0], struct.unpack_from("<Q", r, 80)[0]
+    i = [i for i in range(n) if r[at + 64 * i + 22] & 1][-1]                # the last piece of the dense file: another sum
+    struct.pack_into("<I", r, at + 64 * i + 36, 12345)
+    struct.pack_into("<I", r, 12, zlib.crc32(memoryview(r)[16:]))
+    open(c.pkg + "/m.xsr", "wb").write(r)
+    c.start(); return c.finish(8, NET + ["STOP (in|after) plain: the files of root@model: m.dense: wrong bytes in the [0-9]+ at"])
+
+@case
+def trial(c):
+    c.trial("100 m.dense m.xs1 m.table"); c.start()
+    return c.finish(0, NET + ["m.dense: 10[0-9] MB in", "m.xs1: 6[01] MB past the page cache in", "m.table: 16 pages at once 1[78][0-9] times, 12 times a second: half within", "netdisk.py used [0-9]+ ms of a CPU; [0-9]+ kB",
+                              "read: from root@model: m.table: [0-9]+ reads", "everything came as it has to be"])
+@case
+def trial_dies(c): c.trial("100 m.dense m.xs1 m.table"); c.during(lambda: os.kill(c.pid("files"), signal.SIGKILL), 3, "read"); return c.finish(8, NET + ["STOP (in|after) read: the files of root@model: the connection has ended"])
+
+
+def family(pid):                                # a process and those it has started
+    out, all_ = [pid], [l.split() for l in subprocess.run(["ps", "-eo", "pid,ppid"], capture_output=True, text=True).stdout.splitlines()[1:]]
+    for p in out: out += [int(a) for a, b in all_ if int(b) == p]
+    return out
 
 os.makedirs(WORK, exist_ok=True)
 run_all(Full, CASES, ONLY, workers=5)

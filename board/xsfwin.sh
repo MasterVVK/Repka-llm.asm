@@ -12,20 +12,29 @@
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
 #   MEM ANSWERS CTX   MiB a run may take; seconds for its answers; the context's tokens
 #   AWAKE             the eMMC's controller under /sys, when it must not sleep while the window lasts (guard.sh)
+#   MMC CLOCK         the eMMC's controller (mmc0) and the clock in Hz it has to keep (guard.sh)
+#   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
+#   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
 # MemorySwapMax=0, on the four A76, its reading threads on the A55. Nothing is written but the log and the outputs in
-# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C, MemAvailable below 1.5 GiB,
-# new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time limits, and the eMMC's own: read
-# at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit into MEM and came back page by page.
+# res-DATE-TIME/. No service or frequency is touched, and no setting but that of AWAKE. Guards: any sensor at 85 C,
+# MemAvailable below 1.5 GiB, new kernel lines (anything of mmc or nvme, I/O errors, WARNING, BUG, Oops), the time
+# limits, and the eMMC's own: read at more than 1.5 x LOAD_RATE for 4 s, as it would be if the dense file did not fit
+# into MEM and came back page by page.
+# With files of another board: two connections, which need an ssh agent for their start alone (the log says when it is
+# not needed any more). One only looks, with the same guards over there; through the other the bytes come, no faster
+# than NETARGS' --rate, each piece compared with its CRC-32. Nothing is written there. A connection that ends or hangs
+# ends the run: every read gets an error after 10 s at most. The directory goes away with the window, however it ends.
 # Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
-# 5 memory, 6 temperature, 7 time, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 cd "$HERE" || exit 2
 
 A76=4-7 A55=0-3 ENGINE=./asm-llm-xs THREADS=4
 MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
-MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE=
+MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
+SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES=
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -38,10 +47,18 @@ traps
 
 say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
-as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}"
+as_listed xsfwin.sh guard.sh ask.py window.conf "$ASK" "${ENGINE#./}" $NETFILES
 on_disk "$MNT0" "$DEV0"
-on_disk "$MNT1" "$DEV1"
+[ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
+mmc_at_start
 [ ${#RUNS[@]} -gt 0 ] || quit 2 "window.conf has no RUNS"
+if [ -n "$NET" ]; then
+  command -v ssh > /dev/null && command -v fusermount3 > /dev/null || quit 2 "no ssh or no fusermount3 here"
+  ssh_way
+  source_start
+  net_on "${NETARGS[@]}"
+  say "both connections to $SRC are up: the agent is not needed any more"
+fi
 set -- $SIZES
 while [ $# -ge 2 ]; do
   b=$(stat -L -c %s "$2" 2>/dev/null)
@@ -69,7 +86,8 @@ emmc() { # with every look at the kernel's log: how fast the eMMC is read; what 
   [ -n "$CG" ] && awk -v t="$EPOCHSECONDS" -v v="${v:-0}" '$1 ~ /^(anon|file|file_mapped|workingset_refault_file)$/ { s = s " " $1 " " $2 }
     END { print t, "emmc_mb_s", v s }' "$CG/memory.stat" >> "$OUT/memory.txt" 2>/dev/null
 }
-ALSO=emmc
+also() { emmc; [ -n "$WHY" ] || net_look; [ -n "$WHY" ] || source_look; }
+ALSO=also
 
 LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG=
 for r in "${RUNS[@]}"; do
@@ -80,6 +98,7 @@ for r in "${RUNS[@]}"; do
     --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55" "${more[@]}"
   [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 0" ] || WRONG+=" $r"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
+  net_told "$r"
   PEAK=0
 done
 say "-- what came out"

@@ -43,24 +43,16 @@ if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
 DISKS="${DEV##*/}"
 OUT=$HERE/res-$(date -u +%Y%m%d-%H%M%S)
 mkdir "$OUT" || exit 2
-LOG=$OUT/window.log ALSO=source_look
+LOG=$OUT/window.log ALSO=also
 . ./guard.sh || exit 2
-SSH="ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HERE/known_hosts -o GlobalKnownHostsFile=/dev/null"
-SSH="$SSH -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o ForwardAgent=no -o ControlPath=none"
-SSH="$SSH -c aes128-gcm@openssh.com"
+ssh_way
 traps
 
-SEEN=0 SEEN_AT=0 UP=
-source_look() { # with every full look of the guards: the last word of the other board
-  local l n w
-  l=$(tail -n 1 "$OUT/source.txt" 2>/dev/null); n=$(stat -c %s "$OUT/source.txt" 2>/dev/null)
-  case $l in
-    "BAD "*) WHY="$SRC: ${l#BAD }"; CODE=3; return;;
-  esac
-  if ! kill -0 "$WATCH" 2>/dev/null; then WHY="the connection to $SRC has ended: $l"; CODE=8; return; fi
-  if [ "$n" != "$SEEN" ]; then SEEN=$n SEEN_AT=$SECONDS
-  elif [ $((SECONDS - SEEN_AT)) -ge 12 ]; then WHY="no word from $SRC for 12 s"; CODE=8; return; fi
-  if [ -z "$UP" ] && [ -n "$W0" ]; then # the stream runs: both connections are up
+UP=
+also() { # with every full look of the guards
+  local w
+  source_look
+  if [ -z "$WHY" ] && [ -z "$UP" ] && [ -n "$W0" ]; then # the stream runs: both connections are up
     read -r _ w < <(sectors "${DEV##*/}")
     [ $((w - W0)) -gt 40000 ] && { UP=1; say "the bytes are coming: the agent is not needed any more"; }
   fi
@@ -103,13 +95,7 @@ v=$VERIFY_RATE; [ "$v" -gt 0 ] || v=300
 VERIFY_MAX=${VERIFY_MAX:-$((MB * 13 / 10 / v + 40))}
 WINDOW=${WINDOW:-$((PACK_MAX + VERIFY_MAX + 60))}
 say "$MNT: $DEV, $b bytes free, the files take $SIZE; at most $PACK_MAX s to write, $VERIFY_MAX s to read back"
-: > "$OUT/source.txt"
-{ cat guard.sh; echo "FLOOR=$SRC_FLOOR; watch_board"; } | $SSH "$SRC" 'exec bash -s' >> "$OUT/source.txt" 2>&1 &
-WATCH=$!
-for ((i = 0; i < 60; i++)); do [ -s "$OUT/source.txt" ] && break; kill -0 $WATCH 2>/dev/null || break; sleep 0.25; done
-l=$(tail -n 1 "$OUT/source.txt")
-case $l in "OK "*) say "$SRC: ${l#OK }";; *) quit 8 "$SRC: ${l:-no answer}: not started";; esac
-SEEN_AT=$SECONDS
+source_start
 echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp "${A55##*,}" $$ > /dev/null 2>&1    # this script's own work on the last A55
 
