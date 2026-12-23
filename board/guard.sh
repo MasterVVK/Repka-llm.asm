@@ -13,12 +13,13 @@
 # SWAP_MIB: MiB of swap that a step's scope may use (0), in the file that swap_on has made swap; its pages go to the disk
 # itself, not into zswap, which would first try to compress them in memory.
 # NPU: 1 when the steps use the NPU. New lines of its driver end the window too then (but for "switch iommu domain", which
-# the Repka's driver writes whenever a job is in another domain than the last one), and no signal ends the engine in the
-# middle of an NPU job: ask.py or chat.py goes first, the engine finds its input closed and ends after the prompt it is at.
-# It has GENTLE seconds for that.
+# the Repka's driver writes whenever a job is in another domain than the last one), and no signal ever ends the engine, which
+# may be in the middle of an NPU job: ask.py or chat.py goes, the engine finds its input closed and ends after the prompt it
+# is at. When it still runs after GENTLE seconds it is left as it is, for somebody to look at: exit code 9.
 # stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
-# 6 temperature, 7 time, 8 the disk's clock or the second board, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# 6 temperature, 7 time, 8 the disk's clock or the second board, 9 the engine still runs, 129 / 130 / 143 stopped by HUP /
+# INT / TERM.
 ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
@@ -220,12 +221,12 @@ swap_off() { # by $OUT/swap, so that keeper can do it too
   rm -f "$OUT/swap"; say "$f is no swap any more"
 }
 
-asker_first() { # CGROUP of a step with the NPU: returns when nothing runs there any more, after GENTLE s at most
+asker_first() { # CGROUP of a step with the NPU: 0 when nothing runs there any more, 1 when something does after GENTLE s
   local p t0=$SECONDS
   [ -n "$NPU" ] && [ -n "$1" ] && [ -n "$(cat "$1/cgroup.procs" 2>/dev/null)" ] || return 0
   for p in $(cat "$1/cgroup.procs"); do case $(cat "/proc/$p/comm" 2>/dev/null) in python*) kill -TERM "$p" 2>/dev/null;; esac; done
   while [ -n "$(cat "$1/cgroup.procs" 2>/dev/null)" ]; do
-    [ $((SECONDS - t0)) -lt "$GENTLE" ] || { say "the engine goes on after $GENTLE s: a signal ends it"; return 0; }
+    [ $((SECONDS - t0)) -lt "$GENTLE" ] || { say "THE ENGINE STILL RUNS after $GENTLE s and is left alone, for the NPU's sake: PID $(tr '\n' ' ' < "$1/cgroup.procs")"; return 1; }
     sleep 0.2
   done
   say "the engine has ended by itself after $((SECONDS - t0)) s"
@@ -242,7 +243,7 @@ gone() { # N: waits N times 0.2 s for the step to end
 }
 stop_step() {
   [ -n "$PID" ] || return 0
-  asker_first "$CG"
+  asker_first "$CG" || { PID= CG=; return 1; }
   kill_step TERM
   gone 10 || { kill_step KILL; gone 50; }
   if kill -0 "$PID" 2>/dev/null; then  # in the kernel, waiting for the disk: no signal ends that
@@ -316,7 +317,8 @@ slept() { # MS: what the log says of the controller's sleep since its count was 
 step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; the script ends when a guard does
   local name=$1 limit=$2 mib=$3 cpus=$4 t0 n=0 d r w s= cg z0; shift 4
   local -A r0 w0
-  local swap=(-p MemorySwapMax="${SWAP_MIB:-0}M"); [ "${SWAP_MIB:-0}" -gt 0 ] && swap+=(-p MemoryZSwapMax=0)
+  local swap=(-p MemorySwapMax="${SWAP_MIB:-0}M") most=(-p RuntimeMaxSec=$((limit + 10))); [ -n "$NPU" ] && most=()
+  [ "${SWAP_MIB:-0}" -gt 0 ] && swap+=(-p MemoryZSwapMax=0)
   look all
   [ -n "$WHY" ] && quit $CODE "STOP before $name: $WHY"
   t0=$SECONDS
@@ -333,7 +335,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   z0=$(rd "$SLEEPER")
   t0=$EPOCHREALTIME
   taskset -c "$cpus" systemd-run --scope --quiet --collect --unit="${0##*/}-$name-$$" -p MemoryMax="${mib}M" "${swap[@]}" \
-    -p RuntimeMaxSec=$((limit + 10 + ${NPU:+$GENTLE} + 0)) "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
+    "${most[@]}" "$@" > "$OUT/$name.txt" 2>&1 < /dev/null &
   PID=$!
   local end=$((SECONDS + limit))
   while kill -0 $PID 2>/dev/null; do
@@ -347,7 +349,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
     fi
     if [ -n "$WHY" ]; then
       say "STOP in $name: $WHY; ending it$(slept "$z0")$(mmc_told)"
-      stop_step
+      stop_step || CODE=9
       sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
       quit $CODE "$name ended before its end"
     fi
@@ -357,7 +359,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
     sleep 0.5
   done
   wait $PID; STEPRC=$?
-  asker_first "$CG"
+  asker_first "$CG" || { PID= CG=; quit 9 "STOP after $name"; }
   PID= CG=; rm -f "$OUT/step.pid"
   sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
   sed 's/^/  | /' "$OUT/$name.txt" 2>/dev/null
@@ -387,7 +389,7 @@ drop() { # removes the window's files, only them, by their exact paths
 the_end() {
   local rc=$?
   trap '' INT TERM HUP
-  stop_step
+  stop_step || rc=9
   drop || rc=1
   as_it_was || rc=1
   swap_off || rc=1
@@ -413,7 +415,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
   while kill -0 $$ 2>/dev/null; do sleep 1; done
   local p g i f
   read -r p g < "$OUT/step.pid" 2>/dev/null
-  asker_first "$g"
+  asker_first "$g" || g= p=
   if [ -n "$g" ] && [ -r "$g/cgroup.procs" ]; then for i in $(cat "$g/cgroup.procs"); do kill -KILL "$i" 2>/dev/null; done; fi
   [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null

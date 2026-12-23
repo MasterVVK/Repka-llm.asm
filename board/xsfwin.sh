@@ -18,13 +18,14 @@
 #   FRESH             "RUN ...": before these runs the table's rows leave the page cache: every question is a new one again
 #   MMC CLOCK         the eMMC's controller (mmc0) and the clock in Hz it has to keep (guard.sh)
 #   EMMC_MAX          MB/s at which the eMMC may be read for 4 s (1.5 x LOAD_RATE); 0: no limit, the experts are on it
-#   COPY              a file that goes when the window ends, however it ends: experts that were copied to the eMMC for it
+#   COPY              files that go when the window ends, however it ends: experts that were copied to the eMMC for it
 #   WORN WORN_MMC WORN_MAX SPARE SPARE_FAST   for reading experts from a disk with known errors (guard.sh)
 #   SWAP SWAP_MIB     a file whose contents are not needed any more: it is swap while the window lasts; MiB of it for a run
 #   FIRST_WRONG       1: a run with a wrong answer is the last one
 #   TALK TALK_HOST    a port and an address: nothing is asked here, the run is chat.py, a page to talk to the model, and
 #   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
 #   NPU GENTLE        1: a run uses the NPU (run_NAME=(--npu ...)); the seconds the engine has to end by itself (guard.sh)
+#   free_NAME         MiB of MemAvailable that the run before this one has to have left at its worst moment, else exit 10
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
@@ -38,7 +39,8 @@
 # than NETARGS' --rate, each piece compared with its CRC-32. Nothing is written there. A connection that ends or hangs
 # ends the run: every read gets an error after 10 s at most. The directory goes away with the window, however it ends.
 # Exit: 0 every answer right, 1 another answer or an error, 2 not started, 3 the kernel's log, 4 the eMMC read too fast,
-# 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 129 / 130 / 143 stopped by HUP / INT / TERM.
+# 5 memory, 6 temperature, 7 time, 8 the other board or the disk's clock, 9 the engine still runs (NPU), 10 too little memory
+# for the next run, 129 / 130 / 143 stopped by HUP / INT / TERM.
 export LC_ALL=C LANGUAGE=C
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 cd "$HERE" || exit 2
@@ -86,7 +88,7 @@ say "the files have the sizes of window.conf"
 echo "time step soc hottest sensor avail_mib" > "$OUT/samples.txt"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 DROPPED="is not needed any more"
-[ -n "$COPY" ] && own "$COPY"
+[ -n "$COPY" ] && own $COPY
 keeper & KEEPER=$!
 [ -n "$AWAKE" ] && SLEEPER=$SYS/$AWAKE/power/runtime_suspended_time      # (each step says how long it slept)
 [ -n "$AWAKE" ] && [ -z "$AWAKE_FROM" ] && stay_awake "$AWAKE"
@@ -123,12 +125,19 @@ print(f"{was:.1f} MB of it were in memory, {there():.1f} MB are now")' "$1" 2>&1
 ALSO=also
 
 [ -n "$TALK" ] && ANSWERS=$((TALK_FOR + 15))
-LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0
+LIMIT=$((LOAD_BYTES / 1000000 / LOAD_RATE * 110 / 100 + 20 + ANSWERS)) WRONG= DONE=0 BEFORE=
 for r in "${RUNS[@]}"; do
   declare -n more="run_$r"
   ask=ask_$r; ask=${!ask:-$ASK}
   [ "$r" = "$AWAKE_FROM" ] && stay_awake "$AWAKE"
   case " $FRESH " in *" $r "*) forget "$PLE";; esac
+  need=free_$r
+  if [ -n "${!need}" ] && [ -n "$BEFORE" ]; then
+    least=$(awk -v n="$BEFORE" '$2 == n && (m == "" || $NF < m) { m = $NF } END { print m + 0 }' "$OUT/samples.txt")
+    say "$BEFORE left $least MiB at least, $r is run if that is ${!need} or more"
+    [ "$least" -ge "${!need}" ] || quit 10 "$r is not run"
+  fi
+  BEFORE=$r
   mask=cpus_$r; mask=${!mask:-$A76} opts=(-t $THREADS)
   [ -n "$XS0" ] && opts+=(--xs "$XS0" --xs2 "$XS1" --xs-mem "$XSMEM" --xs-keep "$KEEP" --load-rate "$LOAD_RATE" --xs-cpus "$A55")
   opts+=("${more[@]}")

@@ -170,7 +170,19 @@ def npu_memory(c): npu(c); c.during(lambda: c.a.mem(1500), 6, "plain"); return b
 @case
 def npu_term(c): npu(c); c.during(lambda: c.p.send_signal(signal.SIGTERM), 3, "plain"); return by_itself(c, c.finish(143, ["stopped by TERM", "the engine has ended by itself after [0-9]+ s"]))
 @case
-def npu_stuck(c): npu(c, 1, "; sleep 60"); c.what["GENTLE"] = 9; c.during(lambda: c.a.klines(RKNPU), 2, "plain"); return by_itself(c, c.finish(3, ["the engine goes on after 9 s: a signal ends it"]), False)
+def npu_stuck(c):                               # nobody ends the engine: it still runs when the window is over
+    npu(c, 1, "; sleep 30"); c.what["GENTLE"] = 9; c.during(lambda: c.a.klines(RKNPU), 2, "plain")
+    bad = c.finish(9, ["THE ENGINE STILL RUNS after 9 s and is left alone, .*: PID [0-9]+", "window over in .* exit code 9"])
+    alone = [b for b in bad if b.startswith("still running")]
+    for _ in range(80):
+        if os.path.exists(c.d + "/engine.rc"): break
+        time.sleep(0.5)
+    return by_itself(c, [b for b in bad if b not in alone] + ([] if alone else ["the engine was gone"]))
+@case
+def npu_little(c):                              # the run before has left too little for the next one
+    c.what.update(NPU=1, free_plain=99999, free_one=12001); c.start(); return c.finish(10, ["plain left 12000 MiB at least, one is run if that is 12001 or more", "one is not run"])
+@case
+def npu_enough(c): c.what.update(NPU=1, free_one=12000); c.start(); return c.finish(0, ["plain left 12000 MiB at least", "one: ask: .* 2 of 2 as they", "every answer is that of"])
 @case
 def npu_unused(c):                              # a window without the NPU: its driver's lines are only written down
     npu(c, 0); c.what["RUNS"] = "(plain)"; c.during(lambda: c.a.klines(RKNPU), 1, "plain"); return by_itself(c, c.finish(0, ["kernel: .*RKNPU", "every answer is that of"]))
