@@ -10,6 +10,10 @@ Whole files from one board to another without hurry; for board/xspwin.sh (KIND=f
 
   python3 -I filecopy.py copy FROM TO RATE     one file from one disk of a board to another, for board/xscwin.sh: TO must
                                                not exist; what is written is not compared here
+  python3 -I filecopy.py parts PARTS FROM TO RATE   the same, for board/xsdwin.sh, but only some parts of the file, each at
+                                               its old place; all else in TO is a hole, which takes no room and reads as
+                                               zeros. PARTS: lines OFFSET BYTES, whole pages, in order. TO gets its name
+                                               when its disk gives back what was read from FROM
 
 LIST has a line for each file: NAME BYTES ALGORITHM SUM PATH, with NAME here, PATH there and hashlib's ALGORITHM. The
 sum is compared three times: of what the one board has read, of what has come over, of what the other's disk gives
@@ -152,6 +156,72 @@ def copy(source, there, rate):
     print(f"{there}: written, {size} bytes in {time.monotonic() - t0:.0f} s, the slowest write {slow * 1e3:.0f} ms", flush=True)
 
 
+def named(part):
+    """NAME.part is right: NAME (link does not write over a file, rename would)"""
+    os.link(part, part[:-5])
+    os.unlink(part)
+
+
+def ranges(path, size):
+    found, end = [], 0
+    for line in open(path):
+        at, n = map(int, line.split())
+        if at < end or n <= 0 or at % PAGE or n % PAGE or at + n > -(-size // PAGE) * PAGE:
+            die(f"{path}: a wrong line: {line.strip()}")
+        found.append((at, n))
+        end = at + n
+    return found or die(f"{path}: no parts")
+
+
+def pieces(path, where, size, rate, h):
+    """(place, bytes) of these ranges, whole pages, a MiB at most, past the page cache; h gets them all"""
+    fd, pace, view = direct(path, os.O_RDONLY), Pace(rate), memoryview(mmap.mmap(-1, BLOCK))
+    if os.fstat(fd).st_size != size:
+        die(f"{path}: {os.fstat(fd).st_size} bytes, not {size}")
+    for first, n in where:
+        for at in range(first, first + n, BLOCK):
+            want = min(BLOCK, first + n - at)
+            got = os.preadv(fd, [view[:want]], at)
+            if got != min(want, size - at):
+                die(f"{path}: {got} of {want} bytes at {at}")
+            view[got:want] = bytes(want - got)  # (the file's last page)
+            h.update(view[:want])
+            pace(want)
+            yield at, view[:want]
+    os.close(fd)
+
+
+def parts(which, source, there, rate):
+    size, t0, told = os.stat(source).st_size, time.monotonic(), time.monotonic()
+    where, h, back = ranges(which, size), hashlib.sha256(), hashlib.sha256()
+    if os.path.lexists(there):
+        die(f"{there}: exists already")
+    fd = direct(there + ".part", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    os.ftruncate(fd, size)
+    whole, done, slow = sum(n for _, n in where), 0, 0.0
+    for at, n in where:                         # (a part in one piece on the disk, if it has room for that)
+        if n > PAGE:
+            os.posix_fallocate(fd, at, n)
+    for at, b in pieces(source, where, size, rate, h):
+        t = time.monotonic()
+        if os.pwrite(fd, b, at) != len(b):
+            die(f"{there}: a short write at {at}")
+        done, slow = done + len(b), max(slow, time.monotonic() - t)
+        if time.monotonic() - told >= 5:
+            told = time.monotonic()
+            print(f"{done / 1e6:.0f} of {whole / 1e6:.0f} MB, the slowest write {slow * 1e3:.0f} ms", flush=True)
+    os.ftruncate(fd, size)                      # (its last page may not be a whole one)
+    os.fsync(fd)
+    os.close(fd)
+    print(f"{there}: {len(where)} parts written, {whole} of {size} bytes in {time.monotonic() - t0:.0f} s", flush=True)
+    t0 = time.monotonic()
+    for _ in pieces(there + ".part", where, size, 0, back):
+        pass
+    compare(f"{there} from the disk", back, h.hexdigest())
+    named(there + ".part")
+    print(f"{there}: read back, as they were in {source}, {whole / 1e6 / max(time.monotonic() - t0, 1e-3):.0f} MB/s", flush=True)
+
+
 def check(files, where, rate):
     for name, size, algorithm, digest, _ in files:
         h, t = hashlib.new(algorithm), time.monotonic()
@@ -159,10 +229,8 @@ def check(files, where, rate):
             h.update(b)
         compare(f"{name} from the disk", h, digest)
         print(f"{name}: read back, {algorithm} as in the list, {size / 1e6 / (time.monotonic() - t):.0f} MB/s", flush=True)
-    for name, *_ in files:                      # (link does not write over a file, rename would)
-        part = os.path.join(where, name + ".part")
-        os.link(part, part[:-5])
-        os.unlink(part)
+    for name, *_ in files:
+        named(os.path.join(where, name + ".part"))
     fd = os.open(where, os.O_RDONLY)
     os.fsync(fd)
 
@@ -170,6 +238,9 @@ def check(files, where, rate):
 if __name__ == "__main__":
     if sys.argv[1] == "copy":
         copy(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+        sys.exit(0)
+    if sys.argv[1] == "parts":
+        parts(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]))
         sys.exit(0)
     files, what, n = listed(sys.argv[1]), sys.argv[2], sys.argv[3:]
     if what == "send":
