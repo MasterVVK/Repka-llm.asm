@@ -95,6 +95,18 @@ def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
 @case
+def fresh(c):                                   # one run as the disk is, one with it awake; the table is new to both; other questions for one
+    disk = os.environ.get("PLE_ON_DISK")        # (a tmpfs keeps its pages)
+    if disk: c.what["SIZES"] = c.what["SIZES"].replace(PLE, disk); c.what["PLE"] = disk
+    c.what.update(AWAKE_FROM="one", FRESH='"plain one"', ask_one="ask-one.json"); c.names = NAMES + ["ask-one.json"]
+    json.dump([dict(c.ref[1], name="other")], open(c.pkg + "/ask-one.json", "w")); c.start()
+    bad = c.finish(0, ["plain: ask: again: all 2 tokens as", "plain: rc 0 .*the controller slept [0-9]+ ms", "one: ask: other: all 2 tokens as", "one: ask: .* 1 of 1 as they", "every answer is that of"]
+                   + (["MB of it were in memory, 0.0 MB are now"] if disk else []))
+    t = c.text()
+    if not t.find("== plain") < t.find("does not sleep from here on") < t.find("== one"): bad.append("awake at another time")
+    if t.count("MB of it were in memory") != 2: bad.append("the table was not left behind twice")
+    return bad
+@case
 def talk(c):                                    # a page and the model behind it, for 25 s
     port = 8300 + os.getpid() % 500
     for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
