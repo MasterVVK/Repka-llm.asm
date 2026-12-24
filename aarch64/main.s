@@ -31,7 +31,7 @@
         .equ O_START,   192             // --serve, v6 and v7: the prompt runs from here
         .equ O_MTP,     200             // v7: Qwen4's MTP file (--mtp)
         .equ O_MTPS,    208             // 1: drafts of the MTP block counted (--mtp-stats)
-        .equ O_MTPSPEC, 216             // 1: greedy decode with its drafts (--mtp-spec)
+        .equ O_MTPSPEC, 216             // 1: decode with its drafts (--mtp-spec)
         .equ O_MTPPQ,   224             // the draft head's PQ file (--mtp-pq)
         .equ O_MTPXRMS, 232             // the drafts' head input RMS out (--mtp-xrms)
         .equ O_MTPDRAFT, 240            // --mtp-spec: drafts a pass at most (--mtp-draft)
@@ -46,28 +46,34 @@
         .equ O_HEADLOG, 312             // the heads' inputs out (--head-log)
         .equ O_NPUMIN,  320             // v6, v7: shorter prompts on the CPU (--npu-min)
         .equ O_SIDE,    328             // side threads (--side; < 0: by the CPUs)
-        .equ O_SIZE,    336
+        .equ O_SMP,     336             // --temp and the others: SMP_* (sample.s)
+        .equ O_SEEDED,  368             // 1: --seed was given
+        .equ O_KEEP,    376             // f32 --keep-script (script.s; 0: off)
+        .equ O_TALKS,   384             // --talks (talks.s; 0: one)
+        .equ O_SIZE,    400
         .equ SPEC_GATE_DEF, 0x3f4ccccd  // 0.8f: --mtp-gate's default
         .equ SPEC_FIRST_DEF, 0x3ecccccd // 0.4f: --mtp-first's default
+        .equ SMP_TOPK_DEF, 20           // --top-k's and --top-p's defaults (with
+        .equ SMP_TOPP_DEF, 0x3f733333   // --temp): what Qwen's authors advise, 0.95f
         .equ LK_NMAX,   16              // --lookup: the longest match it looks for
         .equ LK_MIN_DEF, 2              // --lookup-min's default (without --lookup-first)
 
         .equ SRV_TEXT_MAX, 0x100000             // bytes of a request's text
         .equ SRV_MAGIC, 0x31514552              // "REQ1": a request's first bytes
-        .equ SLOT_LAST, 0                       // srv_slot: after the last prompt,
-        .equ SLOT_PREV, 1                       // before it or in the middle of it,
-        .equ SLOT_SYS,  2                       // before the first turn of a user
-        .equ SRV_SLOTS, 3
         .equ SRV_SNAP_MIN, 64                   // a snapshot inside a prompt saves the
                                                 // next ones at least these tokens
         .equ SRV_SYS_MIN, 8                     // before the first turn of a user, with the
                                                 // prompts on the CPU: these
-        .equ SRV_PART,  18                      // the flags' bit of a part of a question
+        .equ SRV_TALK,  19                      // that of a talk's number
+        .equ SRV_FLAGS, 20                      // the bits of the flags that are in use
         .equ SRV_OUT,   4096                    // a token frame: ID, length, bytes
+        .equ ROWS_KEPT, 64                      // rows_back: these tokens' rows stay
+        .equ RUN_TOKENS, 2048                   // pr_part: tokens of a long prompt run
+                                                // at a time
 
 
         .text
-        .global _start
+        .global _start, srv_entries, srv_save_slot, rows_free_ab, srv_same
 
         .macro FLAG sym, target
         mov     x0, x22
@@ -83,6 +89,18 @@
         ldr     \dst, [x20, x21, lsl #3]
         .endm
 
+        .macro NEXT_DEC                 // the next one, a decimal, into s0
+        NEXT_ARG x0
+        bl      parse_dec
+        cbnz    x0, .Lbad_num
+        .endm
+
+        .macro NEXT_INT                 // the next one, digits alone, into x0
+        NEXT_ARG x0
+        bl      parse_int
+        cbnz    x1, .Lbad_num
+        .endm
+
         .macro ERR msg
         mov     x0, #2
         ADR_L   x1, \msg
@@ -93,11 +111,23 @@
 
         .macro  SURE_ON t, no           // the trunk's heads by the PQ scores
         ADR_L   \t, sure_on             // (--head-pq: mtp_sure_heads)? else
-        ldr     \t, [\t]               // to \no
-        cbz     \t, \no
+        ldr     \t, [\t]               // to \no, as when the tokens are chosen
+        cbz     \t, \no                 // in a way that needs all logits (smp_set)
         ADR_L   \t, sure_off
         ldr     \t, [\t]
         cbnz    \t, \no
+        ADR_L   \t, smp_whole
+        ldr     \t, [\t]
+        cbnz    \t, \no
+        .endm
+        .macro  XT_ROOM                 // --xs-share: memory for the passes from
+        ADR_L   x9, xs_talk_to          // position x26 on (xshare.s)
+        ldr     x9, [x9]
+        cmp     x26, x9
+        b.ls    1f
+        mov     x0, x26
+        bl      xt_more
+1:
         .endm
         .macro  SPEC_T0                 // --mtp-spec: the counter now (spec_t0)
         mrs     x9, cntvct_el0
@@ -163,6 +193,11 @@ _start:
         str     x0, [x24, #O_CTX]
         mov     x0, #1
         str     x0, [x24, #O_HP]        // 2 MiB pages for the repacked weights
+        mov     w0, #SMP_TOPK_DEF
+        str     w0, [x24, #(O_SMP + SMP_TOPK)]
+        movz    w0, #(SMP_TOPP_DEF & 0xffff)
+        movk    w0, #(SMP_TOPP_DEF >> 16), lsl #16
+        str     w0, [x24, #(O_SMP + SMP_TOPP)]
         mov     x21, #1
 .Larg:  cmp     x21, x19
         b.hs    .Largs_done
@@ -230,7 +265,20 @@ _start:
         FLAG    flg_xsawake, .Lopt_xsawake
         FLAG    flg_xsguess, .Lopt_xsguess
         FLAG    flg_xsidle, .Lopt_xsidle
+        FLAG    flg_xsshare, .Lopt_xsshare
+        FLAG    flg_xsnpu, .Lopt_xsnpu
+        FLAG    flg_cool, .Lopt_cool
+        FLAG    flg_coolfrom, .Lopt_coolfrom
         FLAG    flg_loadrate, .Lopt_xsrate
+        FLAG    flg_temp, .Lopt_temp
+        FLAG    flg_topk, .Lopt_topk
+        FLAG    flg_topp, .Lopt_topp
+        FLAG    flg_minp, .Lopt_minp
+        FLAG    flg_pres, .Lopt_pres
+        FLAG    flg_freq, .Lopt_freq
+        FLAG    flg_seed, .Lopt_seed
+        FLAG    flg_keep, .Lopt_keep
+        FLAG    flg_talks, .Lopt_talks
         b       .Lusage
 .Lopt_m: NEXT_ARG x0
         str     x0, [x24, #O_MODEL]
@@ -419,16 +467,42 @@ _start:
         bl      parse_u64
         str     x0, [x24, #O_MTPDRAFT]
         b       .Lnext
-.Lopt_mtpgate: NEXT_ARG x0
-        bl      parse_dec
+.Lopt_mtpgate: NEXT_DEC
         fmov    w0, s0
         orr     x0, x0, #(1 << 32)
         str     x0, [x24, #O_MTPGATE]
         b       .Lnext
-.Lopt_mtpfirst: NEXT_ARG x0
-        bl      parse_dec
+.Lopt_mtpfirst: NEXT_DEC
         fmov    w0, s0
         str     x0, [x24, #O_MTPFIRST]
+        b       .Lnext
+.Lopt_temp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_TEMP)]
+        b       .Lnext
+.Lopt_topk: NEXT_INT
+        str     w0, [x24, #(O_SMP + SMP_TOPK)]
+        b       .Lnext
+.Lopt_topp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_TOPP)]
+        b       .Lnext
+.Lopt_minp: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_MINP)]
+        b       .Lnext
+.Lopt_pres: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_PRES)]
+        b       .Lnext
+.Lopt_freq: NEXT_DEC
+        str     s0, [x24, #(O_SMP + SMP_FREQ)]
+        b       .Lnext
+.Lopt_seed: NEXT_INT
+        str     x0, [x24, #(O_SMP + SMP_SEED)]
+        mov     x0, #1
+        str     x0, [x24, #O_SEEDED]
+        b       .Lnext
+.Lopt_keep: NEXT_DEC
+        fcmp    s0, #0.0
+        b.mi    .Lbad_num
+        str     s0, [x24, #O_KEEP]
         b       .Lnext
 .Lopt_lookup: NEXT_ARG x0
         bl      parse_u64
@@ -457,6 +531,27 @@ _start:
         str     x0, [x1]
         b       .Lnext
         .endr
+.Lopt_xsshare:                          // xshare.s
+        mov     x0, #1
+        ADR_L   x1, xs_opt_share
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_xsnpu:                            // xstore.s
+        mov     x0, #1
+        ADR_L   x1, xs_opt_npu
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_cool: NEXT_ARG x0              // cool.s
+        bl      parse_u64
+        mov     x1, #1000               // (millidegrees)
+        mul     x0, x0, x1
+        ADR_L   x1, cool_st
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_coolfrom: NEXT_ARG x0
+        ADR_L   x1, cool_from
+        str     x0, [x1]
+        b       .Lnext
 .Lopt_xsguess: NEXT_ARG x0           // xguess.s
         bl      parse_u64
         ADR_L   x1, xg_opt_n
@@ -482,6 +577,12 @@ _start:
         mov     x0, #1
         str     x0, [x24, #O_TOKENIZE]
         b       .Lnext
+.Lopt_talks: NEXT_INT                   // --talks <n>
+        sub     x9, x0, #1
+        cmp     x9, #TALKS_MAX
+        b.hs    .Lbad_num
+        str     x0, [x24, #O_TALKS]
+        b       .Lnext
 .Lopt_kv: NEXT_ARG x22               // --kv f16 | f32
         mov     x0, x22
         ADR_L   x1, val_f16
@@ -502,12 +603,25 @@ _start:
         mov     x0, #2
         b       sys_exit_group
 
+.Lbad_num:                              // the argument at x21 is no number
+        mov     x0, #2
+        ADR_L   x1, msg_err_num
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x1, [x20, x21, lsl #3]
+        bl      write_cstr
+        ERR     msg_nl0
+
 .Largs_done:
         ldr     x0, [x24, #O_MODEL]
         cbz     x0, .Lusage
+        bl      cool_open               // --cool (cool.s): no sensor is told before the load
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        ldr     x0, [x24, #O_TOKENIZE]  // --load-rate: the weights read at its
+        ldr     x9, [x24, #O_SEEDED]    // no --seed: from the clock
+        cbnz    x9, 1f
+        str     x0, [x24, #(O_SMP + SMP_SEED)]
+1:      ldr     x0, [x24, #O_TOKENIZE]  // --load-rate: the weights read at its
         cbnz    x0, 3f                  // pace before they are used
         .irp    o, O_MODEL, O_MTP, O_MTPPQ, O_HEADPQ
         ldr     x0, [x24, #\o]
@@ -526,6 +640,21 @@ _start:
         cbnz    x9, 2f                  // not for --tokenize
         ldr     x9, [x24, #O_MTP]
         ADR_L   x10, g_mtp_path
+        str     x9, [x10]
+        ldr     x9, [x24, #O_HEADPQ]    // with --head-pq a copy of the LM head
+        ldr     x10, [x24, #O_MTPSPEC]  // only after its file, if at all
+        ldr     x11, [x24, #O_LOOKUP]   // (lmh_settle; decode without drafts
+        orr     x10, x10, x11           // reads the whole head)
+        cmp     x9, #0
+        ccmp    x10, #0, #4, ne
+        cset    x9, ne
+        ADR_L   x10, g_lmh_late
+        str     x9, [x10]
+        ADR_L   x9, xs_path             // with experts on disk (--xs) the memory is
+        ldr     x9, [x9]                // for these: of the head's rows in the file
+        cmp     x9, #0                  // only the frequent ones are read now
+        cset    x9, ne
+        ADR_L   x10, g_lmh_lazy
         str     x9, [x10]
 2:      bl      model_init
         cmp     x0, #0
@@ -557,12 +686,19 @@ _start:
         cbz     x0, 5f
         ERR     msg_err_pq
 5:      ldr     x0, [x24, #O_HEADPQ]    // --head-pq: its second layer, or the
-        cbz     x0, 3f                  // file for both heads
+        cbz     x0, 3f                  // file for both heads. Without drafts
+        ldr     x9, [x24, #O_MTPSPEC]   // (or their statistics) every token
+        ldr     x10, [x24, #O_LOOKUP]   // reads the whole head: no need of it
+        orr     x9, x9, x10
+        ldr     x10, [x24, #O_MTPS]
+        orr     x9, x9, x10
+        cbz     x9, 3f
         mov     x1, #1
         bl      mtp_pq_open
         cbz     x0, 3f
         ERR     msg_err_hpq
-3:      ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
+3:      bl      lmh_settle
+        ldr     x0, [x24, #O_MTPXRMS]   // --mtp-xrms
         cbz     x0, 6f
         bl      mtp_xrms_init
         cbz     x0, 6f
@@ -572,7 +708,27 @@ _start:
         bl      mtp_log_open
         cbz     x0, 4f
         ERR     msg_err_hlog
-4:      bl      sys_clock_ns
+4:      ldr     s0, [x24, #O_KEEP]      // --keep-script
+        fcmp    s0, #0.0
+        b.le    .Lno_keep
+        bl      scr_open
+        cbz     x0, 1f
+        ERR     msg_err_keep
+1:      mov     x0, #2
+        ADR_L   x1, msg_keep1
+        bl      write_cstr
+        ldr     s0, [x24, #O_KEEP]
+        fcvt    d0, s0
+        mov     x0, #2
+        bl      write_f64_3dp
+        mov     x0, #2
+        ADR_L   x1, msg_keep2
+        bl      write_cstr
+.Lno_keep:
+        add     x0, x24, #O_SMP         // how the tokens are drawn (sample.s)
+        bl      smp_set
+        bl      smp_report
+        bl      sys_clock_ns
         ldr     x1, [x24, #O_T0]
         sub     x0, x0, x1
         ucvtf   d0, x0
@@ -723,14 +879,49 @@ _start:
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
+        bl      cool_begin              // --cool: what was before was no work
 .Lprompt:
 39:     mov     x26, #0
-        ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
+        ldr     x0, [x24, #O_START]     // --xs-share: the memory it needs
+        mov     x1, x23
+        mov     x2, #(RUN_TOKENS + RUN_TOKENS / 2) // (pr_part)
+        ADR_L   x9, g_hlog_fd
+        ldr     x9, [x9]
+        cmp     x9, #0
+        csel    x2, x2, x23, eq
+        mov     x3, #ROWS_KEPT
+        bl      xt_begin
+        ldr     x0, [x24, #O_START]     // --serve: the last prompt once more: the
+        cmp     x0, x23                 // state after it is in place (srv_same),
+        b.ne    390f                    // there is nothing to run
+        bl      pr_nologits
+        mov     x26, x23
+        b       5f
+390:    ldr     x0, [x24, #O_BATCH]     // batched when the weights are repacked
         cmp     x0, #1
         b.ls    4f
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill
-        cbz     x0, 44f
-        bl      pr_nologits             // its next token by the codes, or none?
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: q35_prefill, of a long prompt
+        cbz     x0, 44f                 // the last part
+391:    bl      pr_part
+        cbz     x0, 392f
+        ldr     x0, [x24, #O_SERVE]     // --serve: asked to stop between two
+        cbz     x0, 391b                // parts, it ends the prompt here: one
+        bl      srv_waits               // token more, for its logits, then
+        cbz     x0, 391b                // srv_stopped reads the byte
+        ldr     x23, [x24, #O_START]
+        add     x23, x23, #1
+        ADR_L   x9, srv_cut
+        str     x23, [x9]
+        mov     x10, #1                 // (as after a part of a question: the
+        ADR_L   x9, srv_part            // next one leaves SLOT_PREV)
+        str     x10, [x9]
+        ADR_L   x9, q35_cut             // (no snapshot after it)
+        ldr     x10, [x9]
+        cmp     x10, x23
+        b.lo    391b
+        str     xzr, [x9, #8]
+        b       391b
+392:    bl      pr_nologits             // its next token by the codes, or none?
         cmp     x0, #0
         cset    x2, eq                  // else the logits
         ldr     x0, [x25, #CTX_BUF_PROMPT]
@@ -851,7 +1042,12 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
         bl      srv_snapshot
-58:     ADR_L   x9, pr_how              // the first token by the codes
+58:     ADR_L   x9, smp_from            // the answer begins here: for the
+        ldr     x10, [x25, #CTX_BUF_PROMPT] // penalties (sample.s), of whose
+        stp     x23, x10, [x9]          // tokens there is none yet, and for
+        mov     x0, x23                 // --keep-script
+        bl      scr_start
+        ADR_L   x9, pr_how              // the first token by the codes
         ldr     x9, [x9]
         cbz     x9, 581f
         mov     x0, x23
@@ -885,8 +1081,8 @@ _start:
         ldr     x9, [x9]
         cbnz    x9, 64f
         ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        mov     x1, x23
+        bl      pick_token
 64:     mov     x27, x0                 // next token
         mov     x28, #0                 // n_gen
         mov     x26, x23                // pos
@@ -1057,7 +1253,7 @@ _start:
         str     xzr, [x9]
         bl      tok_prof_mark
         .endif
-        // --mtp-spec: greedy decode in passes of the trunk over
+        // --mtp-spec: decode in passes of the trunk over
         // one confirmed token at P (x26) and up to four drafts at P+1...
         // The trunk's DeltaNet states end each pass after the confirmed token;
         // the updates of the drafts taken are done in the next one, or before
@@ -1077,11 +1273,19 @@ _start:
         // (its first draft below --mtp-first); with --lookup-first, or without
         // the block, they come first (lk_first) and the block's entries wait
         // until it drafts again (mtp_draft_from makes them from spec_next on).
+        ldr     x9, [x25, #CTX_BUF_PROMPT] // pick_token: the answer's tokens by
+        ldr     x10, [x25, #CTX_BUF_GEN]   // position (with drafts all of the
+        sub     x10, x10, x23, lsl #2      // text's are in buf_prompt)
+        cmp     x28, #0
+        csel    x9, x9, x10, ne
+        ADR_L   x10, smp_from
+        str     x9, [x10, #8]
         cbz     x28, 7f                 // (its first token is out)
 80:     ldr     x0, [x24, #O_MAX_TOK]   // -n reached: no pass after it
         mov     x21, #1
         cmp     x28, x0
         b.hs    8f
+        XT_ROOM
         add     x11, x26, #1            // the context full (its last position
         ldr     x12, [x25, #CTX_MAX_SEQ] // takes a pass without drafts)
         mov     x21, #2
@@ -1128,7 +1332,7 @@ _start:
         ADR_L   x14, dn_delta
         str     x17, [x14]
         mov     x17, #1                 // the attention of its tokens as decode's
-        ADR_L   x14, qp_g1              // (attn_kv_pass)
+        ADR_L   x14, qp_g1              // (attn_kv_pass, attn_h_pass)
         str     x17, [x14]
         mov     x0, x12
         add     x1, x11, x13            // P + 1 + nd
@@ -1355,8 +1559,8 @@ _start:
         bl      mtp_sure_heads
         b       892f
 891:    ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        add     x1, x26, #1
+        bl      pick_token
         ADR_L   x9, hn_tok
         str     x0, [x9]
 892:    SPEC_T1 1
@@ -1406,14 +1610,15 @@ _start:
         mov     x21, #2
         cmp     x26, x0
         b.hs    8f
+        XT_ROOM
         mov     w0, w27
         mov     x1, x26
         mov     x2, #1
         bl      transformer_forward
         add     x26, x26, #1
         ldr     x0, [x25, #CTX_BUF_LOGITS]
-        ldr     x1, [x25, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        mov     x1, x26
+        bl      pick_token
         mov     x27, x0
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats: the last draft against
         cbz     x0, 75f                 // this token, then the MTP block at
@@ -1451,8 +1656,8 @@ _start:
         mov     x0, #24                 // v6, v7: the steps before the experts
         mov     x1, #8                  // (v7: and PLE)
         bl      moe_prof_print
-        mov     x0, #32                 // v7: QSA past its budget
-        mov     x1, #4
+        mov     x0, #32                 // v7: QSA past its budget; with an f16
+        mov     x1, #6                  // cache the picks and the attention
         bl      moe_prof_print
         mov     x0, #40                 // v7: the mixers' steps, the gate before O
         mov     x1, #7
@@ -1514,6 +1719,7 @@ _start:
         bl      write_cstr
         bl      xs_report               // the experts read from disk
         bl      xg_report
+        bl      cool_report
 .Lmtp_report:
         ldr     x0, [x24, #O_MTPS]      // --mtp-stats (not for a part of a
         ADR_L   x9, srv_part            // question)
@@ -1639,7 +1845,10 @@ _start:
         // split for a full pass, the NPU's K and V for a prompt up to the KV
         // length); then each request read from stdin runs from position 0
         // through the prefill and decode above, its tokens streamed to
-        // stdout, until stdin closes. Frames of little-endian u32 (fields
+        // stdout, until stdin closes. In v6 and v7 only what follows the
+        // furthest state there is of an earlier prompt (srv_reuse), of one
+        // conversation or of several (--talks: talks.s), whose numbers the
+        // end frames give. Frames of little-endian u32 (fields
         // in the order given; scripts/serve.py):
         //   request  "REQ1", text bytes, max tokens (0: MAX_GEN_TOKENS),
         //            flags, the text: chat template applied, special
@@ -1655,24 +1864,39 @@ _start:
         //            bit 13: v6 and v7, the text begins with a u32 k: the
         //            prompt is the first k tokens of the last prompt and its
         //            answer (an end token not among them), then the text's;
-        //            bit 14: v6 and v7, from position 0 whatever states are
-        //            there; bit 18: v6 and v7, the start of a question that is
-        //            still being typed (with 1 as the most tokens): it is run
-        //            for the longer one that comes next, and the state before
-        //            the question stays for one that was changed
-        //   ready    0xfffffffd, vocabulary, KV length, NPU, the prompt's
-        //            attention on the NPU, threads: once, after start
+        //            bit 19 with it: after the k comes the number of the talk
+        //            whose tokens they are; bit 14: v6 and v7, from position 0
+        //            whatever states are
+        //            there; bit 17: before the text (not in its bytes) come
+        //            SMP_SZ bytes, how its tokens are drawn (constants.s:
+        //            SMP_*), else as given at start; bit 18: v6 and v7, the
+        //            start of a question that is still being typed (with 1 as
+        //            the most tokens): it is run for the longer one that comes
+        //            next, and the state before the question stays for one that
+        //            was changed
+        //   ready    0xfffffffc (0xfffffffd: frames without what the talks
+        //            hold), vocabulary, KV length, NPU, the prompt's
+        //            attention on the NPU, threads (bits 0-7), SRV_FLAGS, the
+        //            flags' bits it knows (bits 8-15), and the talks it can
+        //            keep (from bit 16 on; v1 to v5: 0), the bytes of a
+        //            token's rows and of a snapshot: once, after start
         //   token    ID, byte count, the bytes (maybe part of a character)
         //   end      0xffffffff, stop (0 end token, 1 max tokens, 2 KV
-        //            cache full, 3 stopped), prompt tokens, generated tokens,
-        //            prefill and decode ns (u64 each), NPU in the prompt, 0
-        //            (u32: the tokens at its start that were not run, as a
-        //            state after them was there: srv_reuse)
+        //            cache full, 3 stopped, 4 stopped while the prompt was
+        //            read), prompt tokens (4: those run), generated tokens,
+        //            prefill and decode ns (u64 each), NPU in the prompt (bit
+        //            0) and the talk's number (from bit 8 on; v1 to v5: 0),
+        //            the tokens at its start that were not run, as a state
+        //            after them was there; the talks that are kept now, their
+        //            tokens, their snapshots, and how many had to go for this
+        //            prompt
         //   error    0xfffffffe, code (1 no tokens, 2 more than the KV cache
         //            holds, 3 text over SRV_TEXT_MAX bytes, 4 no k tokens to go
-        //            on from), prompt tokens, 0
-        // A byte written to stdin during decode stops it after that token
-        // (any byte but 'R': one that comes after the end is skipped).
+        //            on from or no such talk, 5 a flag it does not know), prompt
+        //            tokens, 0
+        // A byte written to stdin during decode stops it after that token, one
+        // during a long prompt of v6 and v7 after the part that runs (pr_part;
+        // any byte but 'R': one that comes after the end is skipped).
 .Lsrv_init:
         mov     x0, #1
         str     x0, [x24, #O_NPUANY]
@@ -1694,27 +1918,13 @@ _start:
         ADR_L   x10, gx_noat
         ldr     x0, [x10]
         str     x0, [x9, #16]
-        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the snapshots of the state
-        cbz     x0, 1f                  // (srv_slot) and the tokens whose rows
-        bl      q35_snap_bytes          // the KV cache holds
-        add     x19, x0, #63
-        and     x19, x19, #~63
-        mov     x0, #SRV_SLOTS
-        mul     x0, x0, x19
-        mov     x1, #(MAX_PROMPT_TOKENS * 4)
-        add     x0, x0, x1
-        bl      sys_mmap_anon
-        cmn     x0, #4096
-        b.hi    1f                      // no memory: every prompt from 0
-        ADR_L   x9, srv_slot
-        mov     x10, #0
-2:      stp     x0, xzr, [x9], #16
-        add     x0, x0, x19
-        add     x10, x10, #1
-        cmp     x10, #SRV_SLOTS
-        b.lo    2b
-        ADR_L   x9, srv_toks
-        str     x0, [x9]
+        ldr     x0, [x25, #CTX_IS_HYB]  // v6, v7: the snapshots of the state and
+        cbz     x0, 1f                  // the tokens whose rows the KV cache
+        ldr     x0, [x24, #O_TALKS]     // has, for each talk
+        cmp     x0, #0
+        cinc    x0, x0, eq
+        bl      talk_init
+        bl      xt_talks                // (--xs-share: is there memory for them?)
 1:      ADR_L   x9, srv_save            // the state each prompt starts from
         ldr     x0, [x24, #O_BATCH]
         ldr     x1, [x24, #O_MERGE]
@@ -1727,7 +1937,7 @@ _start:
         cbz     x1, 1f
         bl      npu_prompt_save         // x0: the attention on the NPU
 1:      ADR_L   x9, srv_rec
-        movn    w10, #2
+        movn    w10, #3
         ldr     x11, [x25, #CTX_VOCAB_SIZE]
         stp     w10, w11, [x9]
         ldr     x11, [x25, #CTX_MAX_SEQ]
@@ -1736,10 +1946,19 @@ _start:
         stp     w11, w12, [x9, #8]
         ADR_L   x12, tp_n_threads
         ldr     x12, [x12]
+        mov     w13, #(SRV_FLAGS << 8)
+        orr     w12, w12, w13
+        ADR_L   x13, tk_n
+        ldr     x13, [x13]
+        orr     w12, w12, w13, lsl #16
         stp     w0, w12, [x9, #16]
+        ADR_L   x12, tk_cost
+        ldr     x11, [x12]
+        ldr     x12, [x12, #16]
+        stp     w11, w12, [x9, #24]
         mov     x0, #1
         mov     x1, x9
-        mov     x2, #24
+        mov     x2, #32
         bl      sys_write_all
 .Lsrv_loop:
         bl      xs_idle                 // --xs-idle: until a request waits
@@ -1768,6 +1987,15 @@ _start:
         b.ne    .Lsrv_exit              // out of step with the client
         ldr     w19, [x9, #4]           // text bytes
         ldr     w10, [x9, #12]          // flags
+        mov     x23, #0
+        lsr     w11, w10, #SRV_FLAGS    // one of a later client: what it asks
+        cbz     w11, 1f                 // for is not known (the settings of
+        ubfx    x11, x10, #17, #1       // bit 17 come before the text)
+        mov     x12, #SMP_SZ
+        madd    x19, x11, x12, x19
+        mov     x21, #5
+        b       .Lsrv_drain
+1:
         ADR_L   x11, srv_gpu0
         ldp     x12, x13, [x11]
         ldr     x15, [x11, #16]
@@ -1786,9 +2014,6 @@ _start:
         and     w11, w11, w10, lsr #15
         ADR_L   x14, sure_off
         str     x11, [x14]
-        ubfx    w11, w10, #13, #1       // the text after tokens of the last one
-        ADR_L   x14, srv_keep
-        str     x11, [x14]
         ADR_L   x11, gx_share
         str     x12, [x11]
         ADR_L   x11, gx_check
@@ -1798,6 +2023,19 @@ _start:
         ubfx    w10, w10, #16, #1       // the text as token IDs
         ADR_L   x11, srv_ids
         str     x10, [x11]
+        ldr     w0, [x9, #12]           // how its tokens are drawn
+        tbz     w0, #17, 11f
+        mov     x0, #0
+        ADR_L   x1, srv_smp
+        mov     x2, #SMP_SZ
+        bl      sys_read_all
+        cmp     x0, #SMP_SZ
+        b.ne    .Lsrv_exit
+        ADR_L   x0, srv_smp
+        b       12f
+11:     add     x0, x24, #O_SMP
+12:     bl      smp_set
+        ADR_L   x9, srv_hdr
         ldr     w0, [x9, #8]            // max tokens
         mov     x1, #MAX_GEN_TOKENS
         cmp     x0, #0
@@ -1805,7 +2043,7 @@ _start:
         cmp     x0, x1
         csel    x0, x0, x1, ls
         str     x0, [x24, #O_MAX_TOK]
-        mov     x23, #0
+        mov     x21, #3
         mov     x0, #SRV_TEXT_MAX
         cmp     x19, x0
         b.hi    .Lsrv_drain
@@ -1844,10 +2082,19 @@ _start:
         str     xzr, [x9]
         bl      sys_clock_ns
         str     x0, [x24, #O_T0]
-        bl      srv_reuse               // O_START: the tokens that need no run,
-        ldr     x0, [x24, #O_START]     // q35_cut: a snapshot inside the prompt
+        bl      pr_nologits             // (may all of them need no run?)
+        ADR_L   x9, srv_same
+        str     x0, [x9]
+        ADR_L   x9, srv_hdr             // its talk; O_START: the tokens that
+        ldr     w0, [x9, #12]           // need no run, q35_cut: a snapshot
+        ldr     x1, [x24, #O_MAX_TOK]   // inside the prompt
+        bl      talk_pick
+        bl      srv_reuse
+        ldr     x0, [x24, #O_START]
         ADR_L   x9, srv_kept
         str     x0, [x9]
+        ADR_L   x9, srv_cut
+        str     xzr, [x9]
         ADR_L   x9, srv_save            // the state after start: the passes, the
         ldp     x0, x1, [x9]            // NPU and its attention (a prompt with
         str     x0, [x24, #O_BATCH]     // outputs beyond fp16 ran on the CPU,
@@ -1898,8 +2145,8 @@ _start:
         add     x23, x23, x20
         mov     x1, #2
         b       .Lsrv_err
-.Lsrv_drain:                            // a text over SRV_TEXT_MAX: read and
-        mov     x2, #SRV_TEXT_MAX       // dropped
+.Lsrv_drain:                            // a text over SRV_TEXT_MAX, or of a
+        mov     x2, #SRV_TEXT_MAX       // request not known: read and dropped
         cmp     x19, x2
         csel    x20, x19, x2, lo
         sub     x19, x19, x20
@@ -1910,7 +2157,7 @@ _start:
         cmp     x0, x20
         b.ne    .Lsrv_exit
         cbnz    x19, .Lsrv_drain
-        mov     x1, #3
+        mov     x1, x21
 .Lsrv_err:
         ADR_L   x9, srv_rec
         movn    w10, #1
@@ -1922,6 +2169,11 @@ _start:
         bl      sys_write_all
         b       .Lsrv_loop
 .Lsrv_done:
+        ADR_L   x9, srv_cut
+        ldr     x9, [x9]
+        mov     x10, #4
+        cmp     x9, #0
+        csel    x21, x21, x10, eq
         ADR_L   x9, srv_rec
         movn    w10, #0
         stp     w10, w21, [x9]
@@ -1933,18 +2185,35 @@ _start:
         stp     x0, x1, [x9, #16]
         ADR_L   x10, g_npu_on
         ldr     x10, [x10]
+        ADR_L   x11, tk_here            // the talk's number beside it
+        ldr     x11, [x11, #TK_NO]
+        orr     w10, w10, w11, lsl #8
         ADR_L   x11, srv_kept
         ldr     x11, [x11]
         stp     w10, w11, [x9, #32]
+        bl      talk_held
+        ADR_L   x9, srv_rec
+        stp     w0, w1, [x9, #40]
+        stp     w2, w3, [x9, #48]
         mov     x0, #1
         mov     x1, x9
-        mov     x2, #40
+        mov     x2, #56
         bl      sys_write_all
+        bl      srv_trim
+        add     x0, x23, x28            // --xs-share: the experts have the rest
+        mov     x1, #ROWS_KEPT
+        bl      xt_end
         ADR_L   x9, srv_part            // a part of a question: told with the
-        ldr     x9, [x9]                // whole one, and its experts stay
-        cbnz    x9, .Lsrv_next
+        ldr     x9, [x9]                // whole one, and its experts stay (not
+        ADR_L   x10, srv_cut            // so a prompt that was stopped, which
+        ldr     x10, [x10]              // looks like one)
+        cmp     x10, #0
+        ccmp    x9, #0, #4, eq
+        b.ne    .Lsrv_next
         bl      xs_report               // the experts read from disk
         bl      xg_report
+        bl      xt_report
+        bl      cool_report
         b       .Lsrv_loop
 .Lsrv_exit:
         ldr     x0, [x24, #O_GPU]
@@ -1954,27 +2223,32 @@ _start:
         mov     x0, #0
         b       sys_exit_group
 
-// void srv_reuse(void): --serve, v6 and v7: O_START = the tokens at the start
-// of this prompt (n = x23 of them in CTX_BUF_PROMPT) that need no run, mtp_from
+// void srv_reuse(void): --serve, v6 and v7, in the talk that talk_pick has put in
+// place: O_START = the tokens at the start of this prompt (n = x23 of them in
+// CTX_BUF_PROMPT) that need no run, mtp_from
 // the first entry the MTP block makes. The rows of the KV cache, QSA's block
 // keys and the MTP block's entries stay valid for the tokens this prompt has in
 // common with those run last (srv_toks); so of the states after no more tokens
-// than those (and less than n) the one after the most is taken:
+// than those (and less than n) the one after the most is taken. With srv_same it
+// may be the one after all n, when the same prompt comes again: a client that did
+// not wait for the answer, or wants another one. Nothing is run then, as the next
+// token's scores come from the last one's streams, which are kept beside each
+// state (rows_back, tk_rows), and the snapshots stay as they are.
 //   the state in place, after the last answer (srv_live): it goes into
 //     SLOT_PREV as well, for a prompt that takes another turn from there;
 //   SLOT_LAST, after the last prompt: it becomes SLOT_PREV;
 //   SLOT_PREV, before the last prompt;
 //   SLOT_SYS, before the first turn of a user.
-// Snapshots after more tokens are gone. A prompt that starts from none of them
-// or from SLOT_SYS or SLOT_PREV may leave one on its way (q35_cut, its slot in
-// srv_wslot; srv_snapshot counts it when the prompt is done): before its first
-// turn of a user into SLOT_SYS (the next chat's start; SRV_SYS_MIN tokens are
-// enough on the CPU), or, when it leaves the
+// Snapshots after more tokens are gone. A prompt may leave one on its way
+// (q35_cut, its slot in srv_wslot; srv_snapshot counts it when the prompt is
+// done): before its first turn of a user into SLOT_SYS (the next chat's start;
+// also when the text before it came in parts, by prompts of its own), or, when
+// it starts from none of them or from SLOT_SYS or SLOT_PREV and leaves the
 // tokens in common SRV_SNAP_MIN or more after the start, at the last multiple of
 // 16 of them into SLOT_PREV (prompts of one beginning). Flags bit 14: from
 // position 0, and no snapshots. While a question is being typed (flags bit 18:
 // this prompt is a part of it, srv_part: the last one was) SLOT_PREV stays what
-// it was before the first part. x23-x25 as in main.
+// it was before the first part, unless it has none. x23-x25 as in main.
 srv_reuse:
         stp     x29, x30, [sp, #-48]!
         stp     x19, x20, [sp, #16]
@@ -2006,7 +2280,13 @@ srv_reuse:
 10:     ADR_L   x9, srv_slot
         ldr     x10, [x9, #(SLOT_LAST * 16 + 8)]
         cmp     x15, x10
-        csel    x14, x15, x10, hi       // the tokens whose rows are there
+        csel    x14, x15, x10, hi       // the tokens whose rows are there (in a
+        ldr     x10, [x9, #(SLOT_PREV * 16 + 8)] // new talk: up to the state that
+        cmp     x14, x10                // it begins with)
+        csel    x14, x14, x10, hi
+        ldr     x10, [x9, #(SLOT_SYS * 16 + 8)]
+        cmp     x14, x10
+        csel    x14, x14, x10, hi
         cmp     x14, x23
         csel    x14, x14, x23, lo
         ldr     x12, [x25, #CTX_BUF_PROMPT]
@@ -2032,14 +2312,18 @@ srv_reuse:
         mov     x1, x20
         bl      srv_save_slot
 21:     bl      srv_forget
-        b       9f
-3:      ADR_L   x9, srv_slot            // or the snapshot after the most tokens
+        orr     x22, x22, #4            // bit 2: it goes on from the last
+        b       6f                      // prompt
+3:      ADR_L   x9, srv_same            // or the snapshot after the most tokens
+        ldr     x14, [x9]
+        add     x14, x14, x23
+        ADR_L   x9, srv_slot
         mov     x21, #SRV_SLOTS
         mov     x13, #0
 4:      add     x10, x9, x13, lsl #4
         ldr     x10, [x10, #8]
         cmp     x10, x19                // of no more than the ones in common,
-        ccmp    x23, x10, #0, ls        // less than n
+        ccmp    x14, x10, #0, ls        // less than n (or n: srv_same)
         b.ls    5f
         cmp     x10, x20
         csel    x20, x10, x20, hi
@@ -2054,21 +2338,31 @@ srv_reuse:
         sub     x10, x20, #1            // with its first token left the
         cmp     x9, x10                 // prompt's out)
         csel    x10, x9, x10, lo
-        ADR_L   x9, mtp_from
+        ldr     x9, [x24, #O_MTPSPEC]   // (its indexer's raw keys of the block
+        cmp     x9, #0                  // are those of later positions by now:
+        and     x9, x10, #~(QSA_B - 1)  // the snapshot has the trunk's only;
+        csel    x10, x9, x10, ne        // without --mtp-spec an answer leaves
+        ADR_L   x9, mtp_from            // no rows of the streams for more)
         str     x10, [x9]
         ADR_L   x9, srv_slot
         add     x9, x9, x21, lsl #4
         ldr     x1, [x9]
         mov     x0, #1
         bl      q35_snap
-        cmp     x21, #SLOT_LAST
+        cmp     x20, x23                // the last prompt once more: SLOT_PREV
+        b.ne    55f                     // stays, no snapshot inside
+        orr     x22, x22, #4
+        b       9f
+55:     cmp     x21, #SLOT_LAST
         b.ne    6f
+        orr     x22, x22, #4
         ADR_L   x9, srv_slot            // SLOT_LAST's buffer is SLOT_PREV's now
-        ldp     x10, x11, [x9, #(SLOT_LAST * 16)]
-        ldr     x12, [x9, #(SLOT_PREV * 16)]
+        ldp     x12, x13, [x9, #(SLOT_PREV * 16)]
+        cbz     x13, 61f                // (while a question is being typed when
+        tbnz    x22, #0, 6f             // that has none: a talk gives up one of two)
+61:     ldp     x10, x11, [x9, #(SLOT_LAST * 16)]
         stp     x10, x11, [x9, #(SLOT_PREV * 16)]
         stp     x12, xzr, [x9, #(SLOT_LAST * 16)]
-        b       9f
 6:      ADR_L   x9, g_chat              // a snapshot before the first turn of a
         ldr     w10, [x9]               // user (<|im_start|>user)?
         ldr     w11, [x9, #16]
@@ -2094,9 +2388,22 @@ srv_reuse:
         cmp     x15, x9
         ccmp    x15, x20, #0, hs
         b.hi    81f
+        b.ne    8f                      // (at the start: the state in place is
+        ADR_L   x9, srv_slot            // the one)
+        ldr     x10, [x9, #(SLOT_SYS * 16 + 8)]
+        cmp     x10, x15
+        b.eq    8f
+        mov     x0, #SLOT_SYS
+        mov     x1, x20
+        bl      srv_save_slot
 8:      cbnz    x22, 9f
-        mov     x16, #SLOT_PREV         // or at the end of the common ones, if
-        and     x15, x19, #~15          // it does not end there?
+        ADR_L   x9, tk_common           // (a new talk: with any other one)
+        ldr     x9, [x9]
+        cmp     x19, x9
+        csel    x19, x19, x9, hi
+        mov     x13, #SRV_SNAP_MIN      // or at the end of the common ones, if
+        mov     x16, #SLOT_PREV         // it does not end there?
+        and     x15, x19, #~15
         add     x13, x13, x20
         cmp     x15, x13
         ccmp    x23, x19, #0, hs
@@ -2140,42 +2447,47 @@ srv_save_slot:
         b       q35_snap
 
 // uint64 srv_front(void) -> x0: with flags bit 13 the first k tokens of the last
-// prompt and its answer into CTX_BUF_PROMPT and k, the text's first u32 (x22 and
-// x19 without it), or -1 when there are fewer; without it 0. x22 = the text. Leaf.
+// prompt and its answer (with bit SRV_TALK of the talk whose number comes next)
+// into CTX_BUF_PROMPT and k, the text's first u32 (x22 and x19 without them), or
+// -1 when there are fewer, or no such talk; without it 0. x22 = the text.
 srv_front:
+        stp     x29, x30, [sp, #-32]!
+        stp     x20, x21, [sp, #16]
         ADR_L   x22, srv_text
         mov     x0, #0
-        ADR_L   x9, srv_keep
-        ldr     x9, [x9]
-        cbz     x9, 9f
-        mov     x0, #-1
-        ADR_L   x9, srv_toks
-        ldr     x10, [x9]
-        cbz     x10, 9f
+        ADR_L   x9, srv_hdr
+        ldr     w20, [x9, #12]
+        tbz     w20, #13, 9f
+        ADR_L   x0, tk_here
         cmp     x19, #4
-        b.lo    9f
-        ldr     w11, [x22], #4
+        b.lo    8f
+        ldr     w21, [x22], #4
         sub     x19, x19, #4
-        ADR_L   x9, srv_slot            // the prompt's, and the answer's when
-        ldr     x12, [x9, #(SLOT_LAST * 16 + 8)] // its state is there
-        ADR_L   x9, srv_live_n
-        ldr     x13, [x9]
-        ADR_L   x9, srv_all_n
-        ldr     x9, [x9]
-        cmp     x13, #0
-        csel    x12, x9, x12, ne
-        cbz     x11, 9f
-        cmp     x11, x12
-        b.hi    9f
-        mov     x0, x11
+        tbz     w20, #SRV_TALK, 1f
+        cmp     x19, #4
+        b.lo    8f
+        ldr     w0, [x22], #4
+        sub     x19, x19, #4
+        bl      talk_find
+        cbz     x0, 8f
+1:      ldr     x10, [x0, #TK_TOKS]     // (0: no memory for them)
+        ldr     x12, [x0, #TK_ALL]
+        cbz     x10, 8f
+        cbz     x21, 8f
+        cmp     x21, x12
+        b.hi    8f
         ldr     x11, [x25, #CTX_BUF_PROMPT]
-        mov     x12, #0
-1:      ldr     w13, [x10, x12, lsl #2]
-        str     w13, [x11, x12, lsl #2]
-        add     x12, x12, #1
-        cmp     x12, x0
-        b.lo    1b
-9:      ret
+        mov     x0, #0
+2:      ldr     w13, [x10, x0, lsl #2]
+        str     w13, [x11, x0, lsl #2]
+        add     x0, x0, #1
+        cmp     x0, x21
+        b.lo    2b
+        b       9f
+8:      mov     x0, #-1
+9:      ldp     x20, x21, [sp, #16]
+        ldp     x29, x30, [sp], #32
+        ret
 
 // void srv_live(void): --serve, v6 and v7, at the end of an answer: the state
 // in place as after srv_live_n tokens, the last prompt's and all of the
@@ -2233,8 +2545,12 @@ srv_live:
         sub     x12, x19, #1
 4:      ADR_L   x9, srv_mfrom
         str     x12, [x9]
-        add     x10, x23, x28           // the prompt's tokens and all that went
-        cmp     x10, #MAX_PROMPT_TOKENS // out
+        ADR_L   x9, srv_cut             // the prompt's tokens and all that went
+        ldr     x9, [x9]                // out (but the one of a stop between
+        cmp     x9, #0                  // the prompt's parts, which nobody has)
+        csel    x14, x28, xzr, eq
+        add     x10, x23, x14
+        cmp     x10, #MAX_PROMPT_TOKENS
         b.hi    9f
         cmp     x19, x10
         b.hi    9f
@@ -2247,7 +2563,7 @@ srv_live:
         add     x10, x10, x23, lsl #2
         ldr     x11, [x25, #CTX_BUF_GEN]
         mov     x12, #0
-5:      cmp     x12, x28
+5:      cmp     x12, x14
         b.hs    9f
         ldr     w13, [x11, x12, lsl #2]
         str     w13, [x10, x12, lsl #2]
@@ -2257,9 +2573,211 @@ srv_live:
         ldp     x29, x30, [sp], #32
         ret
 
+// uint64 pr_part(void) -> x0: v6 and v7, before a prompt's run: when more than
+// 1.5 RUN_TOKENS of its tokens are left (from O_START), the next RUN_TOKENS are
+// run, with the MTP block's entries of them, their rows go back (rows_back), the
+// rest starts after them, and x0 = 1; else 0. So a prompt of any length needs the
+// rows of some RUN_TOKENS tokens beside the KV cache. x23-x25 as in main.
+pr_part:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        mov     x0, #0
+        ADR_L   x9, g_hlog_fd           // (--head-log: one run, which logs the
+        ldr     x9, [x9]                // head's input of every token)
+        cbnz    x9, 9f
+        ldr     x4, [x24, #O_START]
+        sub     x9, x23, x4
+        cmp     x9, #(RUN_TOKENS + RUN_TOKENS / 2)
+        b.ls    9f
+        add     x19, x4, #RUN_TOKENS    // the part's end
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        mov     x1, x19
+        mov     x2, #0                  // no logits
+        ldr     x3, [x24, #O_BATCH]
+        bl      q35_prefill
+        str     x19, [x24, #O_START]
+        ADR_L   x9, q35_cut             // a snapshot at that very place (one
+        ldp     x9, x1, [x9]            // before it q35_prefill took)
+        cmp     x9, x19
+        ccmp    x1, #0, #4, eq
+        b.eq    1f
+        mov     x0, #0
+        bl      q35_snap
+1:      ADR_L   x20, g_npu_on
+        ldr     x21, [x20]
+        ldr     x0, [x24, #O_MTPS]
+        ldr     x9, [x24, #O_MTPSPEC]
+        orr     x0, x0, x9
+        ADR_L   x9, mtp_on
+        ldr     x9, [x9]
+        cmp     x0, #0
+        ccmp    x9, #0, #4, ne
+        b.eq    2f
+        str     xzr, [x20]              // (on the CPU)
+        ldr     x0, [x25, #CTX_BUF_PROMPT]
+        ADR_L   x9, mtp_from
+        ldr     x1, [x9]
+        str     x19, [x9]
+        mov     x2, x19
+        bl      mtp_prefill
+        str     x21, [x20]
+2:      bl      rows_back
+        cbz     x21, 3f
+        bl      npu_prompt_reset
+3:      mov     x0, #1
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void srv_trim(void): --serve, v6 and v7, once a request is answered: rows_back,
+// after the MTP block's entries up to the state in place that are missing (a
+// request for one token makes none). x23-x28 as in main.
+srv_trim:
+        stp     x29, x30, [sp, #-16]!
+        ldr     x9, [x25, #CTX_IS_HYB]
+        cbz     x9, 9f
+        add     x9, x23, x28            // the prompt's and the answer's rows
+        cmp     x9, #ROWS_KEPT
+        b.ls    9f
+        ADR_L   x9, srv_live_n
+        ldr     x0, [x9]                // (no state in place kept: the prompt's)
+        cmp     x0, #0
+        csel    x0, x0, x23, ne
+        bl      srv_entries
+        bl      rows_back
+9:      ldp     x29, x30, [sp], #16
+        ret
+
+// void srv_entries(uint64 n x0): --serve, v7 when the MTP block drafts: its
+// entries of the first n tokens of srv_toks (a state's) that are missing, but the
+// last one's, which waits for the next token
+srv_entries:
+        cbz     x0, 1f
+        sub     x2, x0, #1
+        ADR_L   x9, srv_toks
+        ldr     x0, [x9]
+        ADR_L   x9, spec_mtp
+        ldr     x9, [x9]
+        cmp     x0, #0
+        ccmp    x9, #0, #4, ne
+        b.eq    1f
+        ADR_L   x9, srv_mfrom
+        ldr     x1, [x9]
+        cmp     x1, x2
+        b.hs    1f
+        str     x2, [x9]
+        ADR_L   x9, g_npu_on
+        str     xzr, [x9]
+        ADR_L   x9, tp_little_off       // (on every thread of the pool)
+        str     xzr, [x9]
+        b       mtp_prefill
+1:      ret
+
+// void rows_back(void): v6 and v7: the rows of the prompt's per-token buffers
+// from ROWS_KEPT on go back to the system. They are indexed by position and take
+// over 110 KiB a token (the residual, the experts' inputs and outputs, the
+// streams), so those of a long text, read in parts or in turns that each go on
+// from the last one, would all stay beside the KV cache. The next run writes
+// rows of its own. Of the ones before its start only the MTP block reads any,
+// for the entries that it makes again there (mtp_from): of the streams the rows
+// of the last block (QSA_B tokens) before each state a prompt can start from
+// stay: the one in place, the snapshots, and the one that a stop between two
+// parts leaves (a token after O_START). x24, x25 as in main.
+rows_back:
+        stp     x29, x30, [sp, #-48]!
+        stp     x19, x20, [sp, #16]
+        str     x21, [sp, #32]
+        ldr     x9, [x25, #CTX_IS_MOE]
+        cbz     x9, 9f
+        ldr     x0, [x24, #O_GPU]
+        cbz     x0, 2f
+        bl      gpux_unpin
+2:      ldr     x19, [x25, #CTX_DIM]
+        lsl     x19, x19, #2
+        .irp    f, MBX, MBXB
+        ldr     x0, [x25, #CTX_BUF_\f]
+        mov     x1, x19
+        bl      rows_free
+        .endr
+        ldr     x0, [x25, #CTX_BUF_MY]
+        ldr     x1, [x25, #CTX_N_USED]
+        mul     x1, x1, x19
+        bl      rows_free
+        ldr     x0, [x25, #CTX_BUF_MQ8]
+        lsr     x1, x19, #2
+        add     x1, x1, x1, lsr #2      // a quantized row: dim * 5 / 4
+        bl      rows_free
+        ldr     x9, [x25, #CTX_IS_Q4]
+        cbz     x9, 9f
+        mov     x19, #ROWS_KEPT         // the streams: from x19 up to the next
+3:      ldr     x20, [x25, #CTX_MAX_SEQ] // rows that stay, x20 .. x21 - 1
+        mov     x21, x20
+        ADR_L   x9, q35_cut             // (a snapshot not counted yet)
+        ldp     x13, x14, [x9]
+        cmp     x14, #0
+        csel    x13, x13, xzr, ne
+        ldr     x14, [x24, #O_START]
+        add     x14, x14, #1
+        ADR_L   x9, srv_live_n
+        ldr     x10, [x9]
+        ADR_L   x9, srv_slot
+        mov     x11, #-1
+4:      cbz     x10, 5f                 // (after no tokens: no state there)
+        sub     x12, x10, #1
+        and     x12, x12, #~(QSA_B - 1)
+        cmp     x10, x19
+        ccmp    x12, x20, #2, hi
+        csel    x20, x12, x20, lo
+        csel    x21, x10, x21, lo
+5:      add     x11, x11, #1            // the slots', then x13 and x14
+        cmp     x11, #(SRV_SLOTS + 1)
+        b.hi    6f
+        mov     x10, x14
+        b.eq    4b
+        cmp     x11, #SRV_SLOTS
+        mov     x10, x13
+        b.eq    4b
+        add     x12, x9, x11, lsl #4
+        ldr     x10, [x12, #8]
+        b       4b
+6:      ldr     x0, [x25, #CTX_BUF_MH]
+        ldr     x1, [x25, #CTX_DIM]
+        lsl     x1, x1, #4
+        mov     x2, x19
+        mov     x3, x20
+        bl      rows_free_ab
+        mov     x19, x21
+        ldr     x9, [x25, #CTX_MAX_SEQ]
+        cmp     x19, x9
+        b.lo    3b
+9:      ldr     x21, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #48
+        ret
+
+// void rows_free(void *rows x0, uint64 bytes x1): the whole pages of the rows,
+// of that many bytes each, from ROWS_KEPT on (rows_free_ab: from x2 to x3 - 1)
+// back to the system: they read as zeros then. x25 as in main.
+rows_free:
+        mov     x2, #ROWS_KEPT
+        ldr     x3, [x25, #CTX_MAX_SEQ]
+rows_free_ab:
+        madd    x9, x2, x1, x0
+        madd    x10, x3, x1, x0
+        add     x9, x9, #4095
+        and     x0, x9, #~4095
+        and     x10, x10, #~4095
+        subs    x1, x10, x0
+        b.ls    1f
+        mov     x2, #MADV_DONTNEED
+        b       sys_madvise
+1:      ret
+
 // uint64 pr_nologits(void) -> x0: whether the prompt runs without logits, and
-// pr_how: 1 when its next token comes from the codes of --head-pq (v7 with
-// --mtp-spec; not with --dump-logits or --head-log, nor for a request that
+// pr_how: 1 when its next token comes from the codes of --head-pq (v7, decode
+// with drafts; not with --dump-logits or --head-log, nor for a request that
 // asks for the whole head). Leaf, x9, x10. x24, x25 as in main.
 pr_nologits:
         mov     x0, #0
@@ -2655,29 +3173,145 @@ lk_report:
         ldp     x29, x30, [sp], #32
         ret
 
-// float parse_dec(const char *s x0) -> s0: a decimal such as 0.8, .75 or 1
-// (digits and one point; anything else ends it)
-parse_dec:
-        mov     x1, #0                          // its digits as an integer
-        mov     x2, #1                          // 10 ^ the digits after the point
-        mov     x3, #0                          // 1: past the point
+// uint64 parse_int(const char *s x0) -> x0: an integer, digits alone; x1: 0, or
+// 1 when the string is none
+parse_int:
+        mov     x2, x0
+        mov     x0, #0
         mov     x5, #10
+        ldrb    w3, [x2], #1
+1:      sub     w3, w3, #'0'
+        cmp     w3, #9
+        b.hi    2f
+        madd    x0, x0, x5, x3
+        ldrb    w3, [x2], #1
+        cbnz    w3, 1b
+        mov     x1, #0
+        ret
+2:      mov     x1, #1
+        ret
+
+// uint64 parse_dec(const char *s x0) -> s0: a decimal such as 0.8, .75, -1 or
+// 1e-3; x0: 0, or 1 when the string is none
+parse_dec:
+        mov     x1, #0                          // its first digits as an integer
+        mov     x2, #0                          // the power of ten to go with it
+        mov     x3, #0                          // 1: past the point
+        mov     x6, #0                          // the digits it has
+        mov     x5, #10
+        ldrb    w8, [x0]
+        cmp     w8, #'-'
+        cinc    x0, x0, eq
 1:      ldrb    w4, [x0], #1
         cmp     w4, #'.'
         b.ne    2f
+        cbnz    x3, 9f
         mov     x3, #1
         b       1b
-2:      sub     w4, w4, #'0'
-        cmp     w4, #9
-        b.hi    3f
-        madd    x1, x1, x5, x4
-        cbz     x3, 1b
-        mul     x2, x2, x5
+2:      sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.hi    4f
+        add     x6, x6, #1
+        lsr     x10, x1, #59                    // no room for another: only its
+        cbnz    x10, 3f                         // place counts
+        madd    x1, x1, x5, x9
+        sub     x2, x2, x3
         b       1b
-3:      ucvtf   s0, x1
-        ucvtf   s1, x2
-        fdiv    s0, s0, s1
+3:      add     x2, x2, #1
+        sub     x2, x2, x3
+        b       1b
+4:      cbz     x6, 9f
+        orr     w9, w4, #0x20
+        cmp     w9, #'e'
+        b.ne    6f
+        ldrb    w7, [x0]                        // the exponent, its sign
+        cmp     w7, #'-'
+        mov     w9, #'+'
+        ccmp    w7, w9, #4, ne
+        cinc    x0, x0, eq
+        mov     x10, #0
+        ldrb    w4, [x0], #1
+        sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.hi    9f
+5:      madd    x10, x10, x5, x9
+        mov     x11, #999                       // (as good as infinite)
+        cmp     x10, x11
+        csel    x10, x10, x11, lo
+        ldrb    w4, [x0], #1
+        sub     w9, w4, #'0'
+        cmp     w9, #9
+        b.ls    5b
+        cmp     w7, #'-'
+        cneg    x10, x10, eq
+        add     x2, x2, x10
+6:      cbnz    w4, 9f                          // something after it
+        ucvtf   d0, x1
+        cbz     x1, 8f
+        fmov    d1, #1.0                        // 10 ^ |x2|
+        fmov    d2, #10.0
+        cmp     x2, #0
+        cneg    x9, x2, lt
+7:      cbz     x9, 75f
+        fmul    d1, d1, d2
+        sub     x9, x9, #1
+        b       7b
+75:     fmul    d2, d0, d1
+        fdiv    d0, d0, d1
+        cmp     x2, #0
+        fcsel   d0, d2, d0, ge
+8:      fneg    d1, d0
+        cmp     w8, #'-'
+        fcsel   d0, d1, d0, eq
+        fcvt    s0, d0
+        mov     x0, #0
         ret
+9:      mov     x0, #1
+        ret
+
+// void smp_report(void): with --temp or a penalty, the settings to stderr. x24
+// as in main.
+smp_report:
+        ADR_L   x9, smp_on
+        ldr     x9, [x9]
+        cbz     x9, 9f
+        stp     x29, x30, [sp, #-16]!
+        .macro  SMP_SAY msg, off        // the message, then the f32 at \off
+        mov     x0, #2
+        ADR_L   x1, \msg
+        bl      write_cstr
+        ldr     s0, [x24, #(O_SMP + \off)]
+        fcvt    d0, s0
+        mov     x0, #2
+        bl      write_f64_3dp
+        .endm
+        SMP_SAY msg_smp1, SMP_TEMP
+        mov     x0, #2
+        ADR_L   x1, msg_smp2
+        bl      write_cstr
+        mov     x0, #2
+        ldr     w1, [x24, #(O_SMP + SMP_TOPK)]  // (0 or more: SMP_KMAX)
+        mov     w9, #SMP_KMAX
+        sub     w10, w1, #1
+        cmp     w10, w9
+        csel    w1, w1, w9, lo
+        bl      write_u64
+        SMP_SAY msg_smp3, SMP_TOPP
+        SMP_SAY msg_smp4, SMP_MINP
+        SMP_SAY msg_smp5, SMP_PRES
+        SMP_SAY msg_smp6, SMP_FREQ
+        mov     x0, #2
+        ADR_L   x1, msg_smp7
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x1, [x24, #(O_SMP + SMP_SEED)]
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, msg_nl
+        mov     x2, #1
+        bl      sys_write_all
+        ldp     x29, x30, [sp], #16
+9:      ret
 
 // void srv_snapshot(void): --serve, v6 and v7: the state after a prompt (x23
 // tokens) into SLOT_LAST, its tokens into srv_toks; the snapshot that it left on
@@ -2696,7 +3330,9 @@ srv_snapshot:
         ADR_L   x9, srv_slot
         add     x9, x9, x11, lsl #4
         str     x10, [x9, #8]
-2:      mov     x0, #SLOT_LAST
+2:      ADR_L   x9, srv_all_n
+        str     x23, [x9]
+        mov     x0, #SLOT_LAST
         mov     x1, x23
         bl      srv_save_slot
         ADR_L   x9, srv_toks
@@ -2748,24 +3384,9 @@ srv_emit:
         ldp     x29, x30, [sp], #16
         ret
 
-// uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
-// client left, or a stop string of serve.py came out), which is read; 0 else
-srv_stopped:
-        stp     x29, x30, [sp, #-16]!
-        bl      srv_waiting
-        cbz     x0, 9f
-        mov     x0, #0
-        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
-        mov     x2, #1
-        SYSCALL SYS_read
-        mov     x0, #1
-9:      ldp     x29, x30, [sp], #16
-        ret
-
-// uint64 srv_waiting(void) -> 1 when stdin has something to read or has ended,
-// else 0
-        .global srv_waiting
-srv_waiting:
+// uint64 srv_waits(void) -> 1 when a byte waits on stdin, or its end; 0 else
+        .global srv_waits, rows_free_ab
+srv_waits:
         stp     x29, x30, [sp, #-32]!
         str     xzr, [sp, #16]          // struct pollfd: fd 0, POLLIN
         mov     w0, #1
@@ -2777,8 +3398,22 @@ srv_waiting:
         mov     x4, #0
         SYSCALL SYS_ppoll
         cmp     x0, #1
-        cset    x0, ge
+        cset    x0, eq
         ldp     x29, x30, [sp], #32
+        ret
+
+// uint64 srv_stopped(void) -> 1 when a byte came on stdin during decode (the
+// client left, or a stop string of serve.py came out), which is read; 0 else
+srv_stopped:
+        stp     x29, x30, [sp, #-16]!
+        bl      srv_waits
+        cbz     x0, 9f
+        mov     x0, #0
+        ADR_L   x1, srv_byte            // (0 bytes at EOF: stopped as well)
+        mov     x2, #1
+        SYSCALL SYS_read
+        mov     x0, #1
+9:      ldp     x29, x30, [sp], #16
         ret
 
 // void hold_wait(const char *path x0): --hold, after the load and every setup
@@ -2993,8 +3628,21 @@ flg_xskeep: .asciz "--xs-keep"
 flg_xsawake: .asciz "--xs-awake"
 flg_xsguess: .asciz "--xs-guess"
 flg_xsidle: .asciz "--xs-idle"
+flg_cool: .asciz "--cool"
+flg_coolfrom: .asciz "--cool-from"
+flg_xsshare: .asciz "--xs-share"
+flg_xsnpu: .asciz "--xs-npu"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
+flg_temp:  .asciz "--temp"
+flg_topk:  .asciz "--top-k"
+flg_topp:  .asciz "--top-p"
+flg_minp:  .asciz "--min-p"
+flg_pres:  .asciz "--presence-penalty"
+flg_freq:  .asciz "--frequency-penalty"
+flg_seed:  .asciz "--seed"
+flg_keep:  .asciz "--keep-script"
+flg_talks: .asciz "--talks"
 msg_mtp1: .asciz "[asm-llm] mtp    : "
 msg_mtp2: .asciz " drafts, "
 msg_mtp3: .asciz " of them the trunk's next token\n"
@@ -3003,6 +3651,17 @@ msg_sure1: .asciz " of the trunk's heads by the PQ scores, "
 msg_sure3: .asciz " with the second layer, "
 msg_sure2: .asciz " then in full\n"
 msg_mtp4: .asciz "[asm-llm] mtp    : ms in "
+msg_smp1: .asciz "[asm-llm] tokens : temperature "
+msg_err_num: .asciz "error: not a number: "
+msg_nl0:  .asciz "\n"
+msg_smp2: .asciz ", top-k "
+msg_smp3: .asciz ", top-p "
+msg_smp4: .asciz ", min-p "
+msg_smp5: .asciz ", penalties "
+msg_smp6: .asciz " and "
+msg_smp7: .asciz ", seed "
+msg_keep1: .asciz "[asm-llm] script : in Cyrillic text words in other letters count "
+msg_keep2: .asciz " less\n"
 msg_lk1:  .asciz "[asm-llm] lookup : "
 msg_lk2:  .asciz " passes with its drafts, "
 msg_lk3:  .asciz " of them the trunk's next token, "
@@ -3043,10 +3702,11 @@ hold_ts: .quad 0, 20000000              // 20 ms (hold_wait)
 msg_err_ovl: .asciz "error: cannot use the --overlay file: not readable, or not made from this model file (scripts/make_overlay.py)\n"
 msg_err_ple: .asciz "error: the model needs its n-gram table (--ple <file>, the GGUF it was converted with)\n"
 msg_err_pq: .asciz "error: cannot use the --mtp-pq file\n"
+msg_err_keep: .asciz "error: no memory for --keep-script\n"
 msg_err_hpq: .asciz "error: cannot use the --head-pq file (a second layer: made with --after of the --mtp-pq file?)\n"
 msg_hq1:    .asciz " heads by the short codes: "
 msg_hq2:    .asciz " rows scored in full, "
-msg_hq3:    .asciz " groups of 4 exact, "
+msg_hq3:    .asciz " exact, "
 msg_hq4:    .asciz " whole heads\n"
         .balign 4
 msg_hq:     .word msg_hq1 - msg_hq, msg_hq2 - msg_hq, msg_hq3 - msg_hq, msg_hq4 - msg_hq
@@ -3059,7 +3719,7 @@ msg_usage:
         .ascii "  -n <max_tokens>      Max generated tokens (default: 128)\n"
         .ascii "  -t <threads>         Threads (default: one per big core of the taskset mask)\n"
         .ascii "  -c <ctx_len>         KV cache length (default: 2048)\n"
-        .ascii "  --kv <f32|f16>       KV cache element type (default: f32; f16 halves it)\n"
+        .ascii "  --kv <f32|f16>       KV cache element type (default f32; f16 halves it, and Qwen4's attention computes in f16)\n"
         .ascii "  --think | --raw      Qwen3 reasoning mode | no chat template\n"
         .ascii "  --tokens <csv>       Pass exact comma-separated token IDs\n"
         .ascii "  --tokenize           Print the prompt token IDs to stdout and exit\n"
@@ -3069,7 +3729,7 @@ msg_usage:
         .ascii "  --hugepages          (default) 2 MiB pages; with --norepack copies the file\n"
         .ascii "  --norepack           Row-major kernel instead of 4-row interleaved (Q8_0 only)\n"
         .ascii "  --chunk-shift <n>    Rows per work chunk = 2^n (default: by core type and thread count)\n"
-        .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone, else 16; 1 = per token)\n"
+        .ascii "  --batch <n>          Prompt tokens per weight pass (default 24 on one or four A76 and on A76 with A55, 32 for Q4_0 on A76 alone and for models with experts, else 16; 1 = per token)\n"
         .ascii "  --side <n>           With --npu and experts: threads beside those of -t that convert weights for the NPU and help\n"
         .ascii "                       with the experts of long prompts (default: one on each A55 of the taskset mask that -t and\n"
         .ascii "                       --gpu leave; 0: none)\n"
@@ -3088,7 +3748,8 @@ msg_usage:
         .ascii "                       weight tiles together (e.g. 0-2 or 0,1,2; default: those of cpu0-2 in the taskset mask\n"
         .ascii "                       that the threads leave, else the first CPU they leave); --gpu-cpu <n> is one CPU\n"
         .ascii "  --gpu-swiglu-cpu     With --gpu: SwiGLU between gate/up and down on those CPUs, not by the swq8 kernel\n"
-        .ascii "  --gpu-attn-cpu       With --gpu: the prompt attention's scores on the threads, not by the aqk kernel\n"
+        .ascii "  --gpu-attn-cpu       With --gpu: the prompt attention's scores on the threads, not by the aqk kernel (Qwen4 with\n"
+        .ascii "                       --kv f16: always)\n"
         .ascii "  --gpu-merge          With --gpu: down's outputs into GPU memory and then into buf_my by the threads, not\n"
         .ascii "                       written by the scatter kernels into buf_my\n"
         .ascii "  --gpu-warm <ms>      With --gpu: from the layer before a prompt's first GPU layer, keep the GPU busy for up\n"
@@ -3104,24 +3765,26 @@ msg_usage:
         .ascii "                       chunks of <n> tokens (default 32, at most 64; 0: on the CPU)\n"
         .ascii "  --hold <file>        Before the prompt (after the load), wait until <file> exists (at most 10 minutes)\n"
         .ascii "  --serve              Many prompts in one process: requests on stdin, tokens on stdout (scripts/serve.py)\n"
+        .ascii "  --talks <n>          With --serve (.asmbin v6, v7): n conversations that take turns, none read again (1-16; 1)\n"
         .ascii "  --overlay <file>     Pages over the model file's, e.g. its dense weights in 6 bits (scripts/make_overlay.py)\n"
         .ascii "  --ple <file>         Qwen4 (.asmbin v7): the GGUF with the n-gram table (per_layer_token_embd)\n"
         .ascii "  --mtp <file>         Qwen4: its MTP block (scripts/export_gguf_q4_mtp.py) as one more layer\n"
         .ascii "  --mtp-stats          With --mtp: draft each next token's next and count the drafts the trunk confirms\n"
-        .ascii "  --mtp-spec           With --mtp: greedy decode checking each draft in one pass with the token before it\n"
+        .ascii "  --mtp-spec           With --mtp: decode that checks each draft in one pass with the token before it\n"
         .ascii "  --mtp-pq <file>      With --mtp: the drafts' LM head by product quantization (scripts/export_head_pq.py):\n"
         .ascii "                       scores of all rows from 4-bit codes, exact logits for the best 256 (Q6_K heads)\n"
         .ascii "  --head-pq <file>     With --mtp-spec and --mtp-pq: the trunk's tokens from these scores and a second layer of\n"
         .ascii "                       them (scripts/export_head_pq.py --after), by the whole head only without a clear margin\n"
         .ascii "                       A file of scripts/export_head_fast.py: both the trunk's tokens and the drafts, no\n"
-        .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's\n"
+        .ascii "                       --mtp-pq; one token in about 50 thousand is not the whole head's; no copy of the LM head\n"
+        .ascii "                       in memory (397 MiB of Qwen4)\n"
         .ascii "  --mtp-xrms <file>    With --mtp: the RMS of each dimension of the drafts' head input, f32, at the end\n"
         .ascii "  --head-log <file>    With --mtp: the LM head's inputs, after each token of a prompt and of each head in decode,\n"
         .ascii "                       for scripts/export_head_fast.py: a u32 (0: the trunk's, 1: a draft's), then dim f32\n"
         .ascii "  --mtp-draft <n>      With --mtp-spec: up to n drafts a pass (1-4, default 1; more need a Q6_K LM head)\n"
         .ascii "  --mtp-gate <p>       With --mtp-draft: a further draft while the product of their probabilities is at least p (0.8)\n"
         .ascii "  --mtp-first <p>      With --mtp-spec: no drafts after a first draft of a probability below p (0.4; 0: always drafts)\n"
-        .ascii "  --lookup <n>         Qwen4: greedy decode checking up to n drafts a pass (1-4) from the text so far: after the\n"
+        .ascii "  --lookup <n>         Qwen4: decode that checks up to n drafts a pass (1-4) from the text so far: after the\n"
         .ascii "                       latest earlier occurrence of its last 16 tokens (or fewer, down to --lookup-min), the tokens\n"
         .ascii "                       that followed, one fewer than the match has; with --mtp-spec in the passes the MTP block\n"
         .ascii "                       leaves without drafts (its first draft below --mtp-first)\n"
@@ -3137,6 +3800,14 @@ msg_usage:
         .ascii "  --xs-idle <n>        With --xs and --serve: while no request waits, the most popular experts take the places of\n"
         .ascii "                       those that the last n passes did not use (default 0: never), so that a question about\n"
         .ascii "                       something else finds more of its experts in memory\n"
+        .ascii "  --xs-share           With --xs: --xs-mem is for the experts and the talk together: they give way as the talk grows\n"
+        .ascii "                       towards --ctx tokens and come back when the next one is shorter\n"
+        .ascii "  --xs-npu             With --xs and --npu: in a prompt the experts with the most tokens run on the NPU as well: faster\n"
+        .ascii "                       from about 500 tokens on, for 52 MiB more of its memory\n"
+        .ascii "  --cool <C>           Qwen3.5 and Qwen4: while a sensor of the board shows more than this, the engine rests between two\n"
+        .ascii "                       steps, the longer the hotter it is: a long text or answer takes more time and no board gets\n"
+        .ascii "                       much warmer (default 0: never); --cool-from <file>: this file tells the temperature, in\n"
+        .ascii "                       thousandths of a degree, not the sensors\n"
         .ascii "  --xs-awake <ms>      With --xs2: 4 KiB of the second disk read after so many ms without a row of the n-gram table to\n"
         .ascii "                       ask for, while a prompt or an answer is made: for a disk whose controller falls asleep\n"
         .ascii "                       between them (default 0: never)\n"
@@ -3146,6 +3817,16 @@ msg_usage:
         .ascii "  --xs-check <n>       With --xs: an expert's rows compared with their CRC-32: 0 the first time they are read\n"
         .ascii "                       (default), 1 never, 2 always\n"
         .ascii "  --lookup-first       With --lookup and --mtp-spec: its drafts first, the MTP block's where the text has no match\n"
+        .ascii "  --temp <t>           Draw the tokens from the model's distribution at temperature <t> (default 0: the largest\n"
+        .ascii "                       logit); the drafts of --mtp-spec and --lookup are checked against the tokens drawn\n"
+        .ascii "  --top-k <k>          With --temp: from the <k> largest logits (default 20; 0: 256, the most)\n"
+        .ascii "  --top-p <p>          With --temp: from the fewest of them whose probabilities add up to <p> (default 0.95; 1: all)\n"
+        .ascii "  --min-p <p>          With --temp: from those at least <p> times as likely as the likeliest (default 0)\n"
+        .ascii "  --seed <n>           With --temp: the same number draws the same text (default: from the clock)\n"
+        .ascii "  --presence-penalty <a>\n"
+        .ascii "  --frequency-penalty <a>  Off the logits of the tokens that the answer holds already: once, and each time (0)\n"
+        .ascii "  --keep-script <b>    In an answer in Cyrillic: <b> off the logits of words in other letters that the text before\n"
+        .ascii "                       does not hold (names in capitals, numbers, code and formulas apart; default 0, off)\n"
         .asciz "  --lookup-min <m>     With --lookup: the shortest match that drafts (1-16; default 2, with --lookup-first --mtp-draft + 1)\n"
 
         .bss
@@ -3183,21 +3864,13 @@ srv_save: .skip 32                      // --serve: O_BATCH, O_MERGE, O_CAP, g_n
 srv_hdr:  .skip 16                      // a request's header
 srv_gpu0: .skip 24                      // gx_share, gx_check, gx_noat given at start
 srv_ids:  .skip 8                       // 1: the request's text is token IDs
-srv_rec:  .skip 48                      // ready, end and error frames
+srv_rec:  .skip 64                      // ready, end and error frames
 srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8
-srv_slot: .skip SRV_SLOTS * 16          // v6, v7: snapshots of the state, each a
-                                        // buffer and its tokens (0: none):
-                                        // SLOT_LAST, SLOT_PREV, SLOT_SYS
-srv_toks: .skip 8                       // the tokens whose rows the KV cache has:
-                                        // the last prompt's, its answer's
-srv_live_n: .skip 8                     // srv_live: the tokens of the state in
-srv_all_n: .skip 8                      // place (0: none), all of srv_toks; the
-srv_mfrom: .skip 8                      // first entry the MTP block lacks
-srv_keep: .skip 8                       // flags bit 13
-srv_part: .skip 8                       // flags bit 18 of the last prompt
+srv_cut:  .skip 8                       // stopped between its parts: its tokens
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
 srv_kept: .skip 8                       // the tokens at its start not run
+srv_same: .skip 8                       // 1: that may be all of them (srv_reuse)
 mtp_from: .skip 8                       // the first MTP entry a prompt makes
 pr_how:   .skip 8                       // 1: the prompt ran without logits
 spec_ph:  .skip 8                       // --mtp-spec: 0 between two passes, 1
@@ -3205,3 +3878,5 @@ spec_ph:  .skip 8                       // --mtp-spec: 0 between two passes, 1
                                         // out, 2 that of one without
 srv_out:  .skip SRV_OUT                 // a token frame
 srv_text: .skip SRV_TEXT_MAX            // a request's text
+        .balign 8
+srv_smp:  .skip SMP_SZ                  // how its tokens are drawn (flags bit 17)

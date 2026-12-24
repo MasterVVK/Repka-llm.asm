@@ -56,7 +56,7 @@
 
         .text
         .global q35_validate, dn_step, dn_alloc, q35_gate, q35_rope, q35_shared
-        .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes
+        .global g_dn_off, rope_any, q35_prefill, q35_snap, q35_snap_bytes, snp_copy
         .global q35_shift
         .global g_dn_bytes, dn_delta, snp_nodn, dn_dlt, q35_snap_slots, q35_cut
         .global dn_pend, dn_hsrc, dn_rbuf, q35_dn_flush, dnr_bytes, qp_g1
@@ -85,14 +85,6 @@
         ADR_L   x0, dnb_gates_item
         mov     x1, x26
         bl      tp_for
-        .endm
-        .macro  SET_KTAB_LMH            // the LM head's (Q6_K in v7 files with
-        ADR_L   x9, g_lmh_wt            // Q4F_LMH6)
-        ldr     w10, [x9]
-        mov     x9, #40
-        mul     x10, x10, x9
-        ADR_L   x9, g_ktab
-        str     x10, [x9]
         .endm
 
 // uint32 q35_validate(const void *hdr x0, uint64 size x1) -> w0 = 0, or 1:
@@ -1132,12 +1124,14 @@ q35_prefill:
         cmp     x0, x9
         csel    x0, x0, x9, hs
         bl      npu_ring_lay
-        mov     x1, x24
-41:
-        mov     x1, #MAX_BATCH                  // the CPU: of up to MAX_BATCH,
-        sub     x0, x23, x4                     // equal too (a small last one
-        bl      qp_even                         // would stream the weights for a
-        str     x0, [sp, #QF_CPUP]              // few tokens)
+        mov     x3, x24
+41:     sub     x9, x3, #1                      // the CPU: of up to `pass`, at
+        mov     x1, #MAX_BATCH                  // most MAX_BATCH, equal too (a
+        cmp     x9, x1                          // small last one would stream the
+        csel    x1, x3, x1, lo                  // weights for a few tokens)
+        sub     x0, x23, x4
+        bl      qp_even
+        str     x0, [sp, #QF_CPUP]
         sub     x0, x20, x23
         bl      qp_even
         str     x0, [sp, #(QF_PASS2 + 8)]
@@ -1373,7 +1367,8 @@ q35_prefill:
         mov     x0, x24
         bl      gpux_pfin
 81:     MPROF   13
-82:     str     x26, [x28, #QP_B]
+82:     bl      cool_step                       // --cool: a rest when the board is hot
+        str     x26, [x28, #QP_B]
         str     x25, [x28, #QP_POS0]
         mul     x0, x25, x21
         lsl     x0, x0, #2
@@ -1484,6 +1479,10 @@ q35_prefill:
         bl      qsa_pf
         mov     x23, x0
 .Lqp_noqsa:
+        ADR_L   x9, ah_on                       // QSA over an f16 cache: in half
+        ldr     x9, [x9]                        // precision (attnh.s)
+        cbnz    x9, .Lqp_half
+.Lqp_full:
         ADR_L   x9, qp_g1                       // a pass of --mtp-spec: its tokens
         ldr     x9, [x9]                        // over their rows at once
         cbnz    x9, .Lqp_kvp                    // (attnpass.s)
@@ -1531,6 +1530,7 @@ q35_prefill:
         mov     x1, x26
         mov     x2, x25
         mov     x3, x23
+        mov     x4, #0
         bl      attn_kv_pass
         ADR_L   x9, ap_qsrc
         str     xzr, [x9]
@@ -1538,6 +1538,31 @@ q35_prefill:
         cbnz    x23, .Lqp_qsa                   // (not a pass it takes)
         b       .Lqp_dense
 1:      bl      gpux_apass_end                  // (no GPU job reaches here)
+        MPROF   20
+        b       .Lqp_out
+.Lqp_half:                                      // groups of AH_G tokens
+        ADR_L   x9, ap_qsrc
+        ldr     x0, [x28, #QP_DNB]
+        ldr     x1, [x28, #QP_ROW]
+        stp     x0, x1, [x9]
+        str     xzr, [sp, #QF_SAVE_N]
+1:      ldr     x3, [sp, #QF_SAVE_N]
+        mov     x0, x24
+        sub     x1, x26, x3
+        mov     x9, #AH_G
+        cmp     x1, x9
+        csel    x1, x1, x9, ls
+        add     x2, x25, x3
+        bl      attn_h_pass
+        cbz     x0, 2f
+        ldr     x3, [sp, #QF_SAVE_N]
+        add     x3, x3, #AH_G
+        str     x3, [sp, #QF_SAVE_N]
+        cmp     x3, x26
+        b.lo    1b
+2:      ADR_L   x9, ap_qsrc
+        str     xzr, [x9]
+        cbz     x0, .Lqp_full                   // (a layer without an indexer)
         MPROF   20
         b       .Lqp_out
 .Lqp_tok:
@@ -1570,12 +1595,14 @@ q35_prefill:
         str     x25, [x9]
         b       .Lqp_out
 .Lqp_qsa:                                       // QSA past the budget: groups of
-        ADR_L   x9, ap_qsrc                     // QSA_G tokens (tp_ab_b of them
-        ldr     x0, [x28, #QP_DNB]              // from fb_t0), each over the union
-        ldr     x1, [x28, #QP_ROW]              // of their rows with a mask of its
-        stp     x0, x1, [x9]                    // own (qsa_pf_grp), or the cache; a
-                                                // pass of --mtp-spec (qp_g1) that
-                                                // attn_kv_pass does not take one
+        ADR_L   x9, ap_qsrc                     // QSA_G tokens, each over its own
+        ldr     x0, [x28, #QP_DNB]              // rows (attn_kv_pass). A group it
+        ldr     x1, [x28, #QP_ROW]              // does not take (tp_ab_b tokens
+        stp     x0, x1, [x9]                    // from fb_t0): each over the union
+                                                // of their rows with a mask of its
+                                                // own (qsa_pf_grp), or the cache;
+                                                // a pass of --mtp-spec (qp_g1), of
+                                                // more tokens than it takes, one
                                                 // token at a time: the union is then
                                                 // the token's own rows, in the lanes
                                                 // decode adds them, so the pass is
@@ -1584,6 +1611,25 @@ q35_prefill:
 .Lqp_qsa_grp:
         cmp     x23, x26
         b.hs    .Lqp_qsa_done
+        ADR_L   x9, qp_g1
+        ldr     x9, [x9]
+        cbnz    x9, .Lqp_qsa_old
+        sub     x2, x26, x23
+        mov     x1, #QSA_G              // each token over its own rows
+        cmp     x2, x1
+        csel    x1, x2, x1, ls
+        add     x2, x25, x23
+        add     x9, x2, x1
+        lsr     x9, x9, #2
+        ADR_L   x10, qsa_keep
+        ldr     x10, [x10]
+        cmp     x9, x10
+        cset    x3, hi
+        mov     x0, x24
+        mov     x4, x23
+        bl      attn_kv_pass
+        cbnz    x0, .Lqp_qsa_next
+.Lqp_qsa_old:
         sub     x2, x26, x23
         ADR_L   x9, qp_g1                       // a pass of --mtp-spec: groups
         ldr     x9, [x9]                        // of one token
@@ -1628,6 +1674,9 @@ q35_prefill:
         mov     x9, #QSA_G
         csinc   x9, x9, xzr, eq
         add     x23, x23, x9
+        b       .Lqp_qsa_grp
+.Lqp_qsa_next:
+        add     x23, x23, #QSA_G
         b       .Lqp_qsa_grp
 .Lqp_qsa_done:
         bl      gpux_apass_end                  // (no GPU job reaches here)
@@ -1857,6 +1906,7 @@ q35_prefill:
         stp     xzr, xzr, [x9, #(8 * 9)]
         stp     xzr, xzr, [x9, #(8 * 11)]
         str     xzr, [x9, #(8 * 13)]
+        stp     xzr, xzr, [x9, #(8 * 36)]   // (attnh.s: in generation too)
         ADR_L   x9, npu_ring_ns         // the NPU's ring (npu.s): its
         ldp     x23, x24, [x9]          // conversions, and those that ran
         stp     xzr, xzr, [x9]          // before a matmul, not meanwhile
@@ -4684,7 +4734,8 @@ dn_pend:  .skip 8                               // --mtp-spec: the drafts taken 
 dn_hsrc:  .skip 8                               // the last one's set of slots minus
                                                 // the trunk's (its history)
 qp_g1:    .skip 8                               // 1: a pass of --mtp-spec (its
-                                                // attention: attn_kv_pass)
+                                                // attention: attn_kv_pass, or
+                                                // attn_h_pass)
 dn_rbuf:  .skip 8                               // the drafts' records [layer][SPEC_BMAX]
 dnr_p:    .skip 32                              // a layer's: the first, a record's
                                                 // bytes, delta's and the decays' offsets

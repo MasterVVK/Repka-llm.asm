@@ -834,8 +834,9 @@ tp_for_steps:
         mov     x20, x1
         ADR_L   x0, tp_n_threads
         ldr     x0, [x0]
-        cmp     x0, #1
-        b.gt    2f
+        cmp     x0, #1                  // one thread, or one item: here
+        ccmp    x20, #1, #0, gt
+        b.hi    2f
         mov     x21, #0
 1:      cmp     x21, x20
         b.hs    3f
@@ -1107,6 +1108,8 @@ gemv_kernels:                           // by kernel variant: A55, then 1, 2, 3,
         .quad   matmul_q6_0_4x4_pf3, matmul_q6_0_4x4_pf     // g_ktab = 240: Q6_0 (v7's dense rows)
         .quad   matmul_q5_0_4x4_a55, matmul_q5_0_4x4_pf1, matmul_q5_0_4x4_pf2
         .quad   matmul_q5_0_4x4_pf3, matmul_q5_0_4x4_pf     // g_ktab = 280: Q5_0 (the same)
+        .quad   matmul_q6k_file, matmul_q6k_file, matmul_q6k_file
+        .quad   matmul_q6k_file, matmul_q6k_file            // KT_LMH_FILE: the LM head's, not copied
         .global batch_kernels
 batch_kernels:                          // the same for the batched prefill GEMM
         .quad   matmul_q8_0_4x4b_a55, matmul_q8_0_4x4n_pf1, matmul_q8_0_4x4n_pf2

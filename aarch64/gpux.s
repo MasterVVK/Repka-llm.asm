@@ -159,7 +159,7 @@
         .equ GXD_FAUA,        0x640             // PLE's
         .equ GXD_FAUP,        0x680
         // the GPU's timestamps and cycle counts of a submission (STORE_STATE),
-        // in the event page after the sync object, a set per batch parity:
+        // in the event page before the sync objects, a set per batch parity:
         // u64 ticks, u64 cycles at its start, before and after gate/up,
         // SwiGLU and down (in that order), at its end
         .equ GXT_BASE,        256
@@ -240,8 +240,8 @@
         .if GXD_FAUP + 8 * GX_RFAU > 4096
         .error "PLE's FAU table is past the descriptor page"
         .endif
-        .if GXT_PBASE + GXT_SET > 4096
-        .error "PLE's timestamps are past the event page"
+        .if GXT_PBASE + GXT_SET > EVT_SYNC
+        .error "PLE's timestamps reach the sync objects"
         .endif
         // gx_bx: per expert of the batch: first slot, real slots, slots, its
         // first pair in buf_mgrp's list (u32 each)
@@ -334,6 +334,7 @@
 
         .text
         .global gpux_init, gpux_select, gpux_wait, gpux_report, gpux_close
+        .global gpux_unpin
         .global gpux_pbegin, gpux_pple, gpux_pcheck, gpux_pfin, gx_pchunk
         .global gx_on, gx_share, gx_sel, gx_kdir, gx_verbose, gx_parse_cpus
         .global gx_word_is
@@ -4667,6 +4668,18 @@ gx_rimp_drop:
 9:      ldp     x29, x30, [sp], #16
         ret
 
+// void gpux_unpin(void): both imports dropped, before pages of buf_my and
+// buf_mbxb go back to the system (main.s: rows_back): the GPU would keep the old
+// ones. A warm-up that still runs is ended first. The main thread, between two
+// prompts.
+gpux_unpin:
+        stp     x29, x30, [sp, #-16]!
+        bl      gx_idle
+        bl      gx_rimp_drop
+        bl      gx_imp_drop
+        ldp     x29, x30, [sp], #16
+        ret
+
 // uint64 gx_rimp_clean(void) -> 1 if an import of buf_mbxb was live: its
 // whole pages cleaned and gx_rimp cleared, for its release, as gx_imp_clean
 // does for buf_my's (the release invalidates them in the CPUs' caches, and the
@@ -5311,7 +5324,8 @@ gx_run_router:
 // - the scores [token][head][gx_aS] of a pass: written by the GPU alone, read
 //   by the pool's items after DC CIVAC (ap_gsc);
 // - the work list of a job (the GPU thread: gx_run_attn).
-// A message once aqk is loaded.
+// With an f16 cache whose attention attnh.s computes: none of it. A message once
+// aqk is loaded.
 gx_ainit:
         stp     x29, x30, [sp, #-96]!
         stp     x19, x20, [sp, #16]
@@ -5322,6 +5336,9 @@ gx_ainit:
         ADR_L   x9, gx_kgpu
         ldr     x9, [x9, #(8 * GXN_AQK)]
         cbz     x9, .Lai_ret                    // no kernel: nothing to say
+        ADR_L   x9, ah_on                       // attnh.s has the attention: the
+        ldr     x9, [x9]                        // same bits as in decode
+        cbnz    x9, .Lai_half
         ADR_L   x19, g_ctx
         ldr     x9, [x19, #CTX_IS_HYB]          // q35_prefill's attention layers
         cbz     x9, .Lai_no
@@ -5455,6 +5472,10 @@ gx_ainit:
         b       .Lai_ret
 .Lai_mem:
         ADR_L   x0, gxm_akmem
+        bl      gx_msg
+        b       .Lai_ret
+.Lai_half:
+        ADR_L   x0, gxm_akh
         bl      gx_msg
         b       .Lai_ret
 .Lai_no:
@@ -7361,6 +7382,7 @@ gxm_ak1:        .asciz "[asm-llm] gpu    : the attention's scores on the GPU (aq
 gxm_ak2:        .asciz " positions; K' "
 gxm_ak3:        .asciz " MiB, scores "
 gxm_akno:       .asciz "[asm-llm] gpu    : aqk_d256 loaded, but the model has no attention layers whose query heads make groups of 4 within a kv head: the attention on the CPU\n"
+gxm_akh:        .asciz "[asm-llm] gpu    : an f16 cache: the attention on the CPU, in half precision\n"
 gxm_akmem:      .asciz "[asm-llm] gpu    : no GPU memory for the attention's scores: the attention on the CPU\n"
 gxm_afail:      .asciz "[asm-llm] gpu    : an attention dispatch failed: its pass's scores and the rest of the run on the CPU\n"
 gxr_az0:        .asciz "[asm-llm] gpu    : ERROR: the attention's scores of layer "

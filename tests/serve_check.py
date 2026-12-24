@@ -5,19 +5,32 @@ of the others. The engine is a stand-in (this file, run by serve.py), whose toke
 Each way of leaving is followed by three requests of others, at once or when the engine has long been done: each has to
 get its own answer, all of it. The ways: the connection reset (RST) or closed (FIN) before the first token, in the middle
 of the answer, while waiting for another's turn; with a stream and without; in a chat that goes on (the engine's KEEP
-flag). Then many clients at once, a third of which leave. Last, an engine that does not end an answer nobody wants: the
-server has to give up, not to go on."""
+flag). Then many clients at once, a third of which leave. A long answer has to end soon after its client has left, also
+where nothing is written to it for long (no stream, a call of a tool), and when the client stays connected and takes
+nothing (as one that has lost its network). Who leaves while a long text is read stops that too; an engine that has to
+read such a text to its end takes its time for it, and the others get their answers after that. Then an engine that does
+not end an answer nobody wants: the server has to give up, not to go on. Last, how a request's tokens are to be drawn
+("temperature" and its neighbours): the engine gets these settings with every request, and a wrong one is refused. And an
+engine that keeps several conversations (--talks): each goes on in its own, one that the engine has given up is sent whole,
+and a question that is being typed takes no place from the others' chats."""
 import http.client, json, os, random, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-READY, END, ERROR = 0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFE
-KEEP = 1 << 13
+READY, END, ERROR = 0xFFFFFFFC, 0xFFFFFFFF, 0xFFFFFFFE
+KEEP, DRAW, TALK = 1 << 13, 1 << 17, 1 << 19
+ROW, SNAP = 24000, 60 << 20         # the bytes of a token of a chat, and of a snapshot (here every chat has one)
 PROMPT_S, TOKEN_S, TOKENS = 0.12, 0.01, 12
+LONG = {b"long": (400, b" word"), b"call": (400, b" word"), b"flood": (30000, b" " + b"word" * 256)}
+READ_S = 30                         # of a prompt whose mark begins with "read", unless the engine is stopped on the way
+SOLID_S = 3                         # with "solid", whatever comes (as models of v1 to v5 read it)
+CALL = b"<tool_call>\n<function=f>\n<parameter=a>\n"
+TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]
 
 
 def engine():
     """The stand-in: `asm-llm --serve` as serve.py sees it (main.s: .Lsrv_loop, srv_stopped). An answer is TOKENS times " mark", its prompt takes PROMPT_S.
-    The mark is the last [...] of the text. FAKE_LOG: a line for every request, with the number of tokens it sent."""
+    The mark is the last [...] of the text; LONG: the marks with longer answers (call: in a call). With "alone" it gives up
+    its other talks. A byte is a token. FAKE_LOG: a line for every request, with the number of tokens it sent."""
     i, o, log = sys.stdin.buffer.raw, sys.stdout.buffer, open(os.environ["FAKE_LOG"], "a", buffering=1)
 
     def take(n):
@@ -28,55 +41,75 @@ def engine():
                 sys.exit(0)
             b += c
         return b
-    o.write(struct.pack("<6I", READY, 248320, 2048, 0, 0, 4)); o.flush()
-    had = 0
+    npu = int("FAKE_NPU" in os.environ)
+    talks = int(sys.argv[sys.argv.index("--talks") + 1]) if "--talks" in sys.argv else 1
+    if "FAKE_OLD" in os.environ:
+        o.write(struct.pack("<6I", READY + 1, 248320, 2048, npu, 0, talks << 16 | 19 << 8 | 4)); o.flush()
+    else:
+        o.write(struct.pack("<8I", READY, 248320, 2048, npu, 0, talks << 16 | 20 << 8 | 4, ROW, SNAP)); o.flush()
+    had, no = {}, 0             # the tokens of its talks by their numbers, the one used last at the end; the last number
     while True:
         while take(1) != b"R":      # (a stop that came after the end of its answer)
             pass
         if take(3) != b"EQ1":
             sys.exit(1)             # out of step with the client
         n, limit, flags = struct.unpack("<III", take(12))
-        text = take(n)
+        draw = take(32) if flags & DRAW else b""
+        text, kept = take(n), 0
         if flags & KEEP:
-            kept = struct.unpack("<I", text[:4])[0]
-            text = text[4:]
-            if kept > had:
+            kept, talk = struct.unpack("<II", text[:8])
+            text = text[8:]
+            if not flags & TALK or kept > had.get(talk, 0):
                 o.write(struct.pack("<IIII", ERROR, 4, 0, 0)); o.flush()
                 continue
-        mark = re.findall(rb"\[([a-z0-9-]+)\]", text)[-1]
-        time.sleep(PROMPT_S)
-        sent, why = 0, 0
-        while sent < min(limit or TOKENS, TOKENS):
-            if select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
+        else:
+            no += 1; talk = no
+        mark = (re.findall(rb"\[([a-z0-9-]+)\]", text) or [b"none"])[-1]
+        sent, why, ran = 0, 0, kept + len(text)
+        count, word = LONG.get(mark.split(b"-")[0], (TOKENS, b" " + mark))
+        if not mark.startswith(b"read"):
+            time.sleep(SOLID_S if mark.startswith(b"solid") else PROMPT_S)
+        elif select.select([i], [], [], READ_S)[0]:
+            count, why, ran = 1, 4, 5   # (its first 5 tokens; the byte is read after the end, as with one token at most)
+        while sent < min(limit or count, count):
+            if why == 0 and select.select([i], [], [], 0)[0] and not mark.startswith(b"deaf"):
                 take(1)             # (any byte is a stop)
                 why = 3
                 break
-            b = b" " + mark
+            b = CALL if mark.startswith(b"call") and not sent else word
             o.write(struct.pack("<II", 1000 + sent, len(b)) + b); o.flush()
             sent += 1
-            time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
-        had = len(text) + sent
-        o.write(struct.pack("<IIIIQQII", END, why, len(text), sent, 10 ** 8, 10 ** 8, 0, 0)); o.flush()
-        log.write("%s %d %s\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole"))
+            if not mark.startswith(b"flood"):
+                time.sleep(TOKEN_S if not (mark.startswith(b"deaf") and sent > 2) else 3600)
+        had.pop(talk, 0); had[talk] = ran + sent
+        gone = len(had) - 1 if mark.startswith(b"alone") else int(len(had) > talks)
+        for k in list(had)[:gone]:
+            del had[k]
+        o.write(struct.pack("<IIIIQQ6I", END, why, ran, sent, 10 ** 8, 10 ** 8, talk << 8, 0, len(had), sum(had.values()), len(had), gone)); o.flush()
+        log.write("%s %d %s %s %d\n" % (mark.decode(), sent, "keep" if flags & KEEP else "whole", draw.hex() or "none", talk))
 
 
 class Server:
-    def __init__(self, serve, left_s=None):
+    def __init__(self, serve, left_s=None, client_s=None, args=(), old=False, npu=False):
         self.dir = tempfile.TemporaryDirectory()
         d = self.dir.name
         with open(d + "/model", "wb") as f:
             f.write(struct.pack("<4sI", b"ASML", 7))
         with open(d + "/engine", "w") as f:
-            f.write("#!/bin/sh\nexec %s %s engine\n" % (sys.executable, os.path.abspath(__file__)))
+            f.write("#!/bin/sh\nexec %s %s engine \"$@\"\n" % (sys.executable, os.path.abspath(__file__)))
         os.chmod(d + "/engine", 0o755)
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
         self.log, self.err = d + "/log", open(d + "/err", "w+")
         code = "import sys; sys.argv[0] = %r; sys.path.insert(0, %r); import serve\n" % (serve, os.path.dirname(serve))
         if left_s:
             code += "serve.LEFT_S = %r\n" % left_s
+        if client_s:
+            code += "if serve.Handler.timeout: serve.Handler.timeout = %r\n" % client_s    # (none: the test finds that)
         self.p = subprocess.Popen([sys.executable, "-c", code + "serve.main()", "--engine", d + "/engine", "--model",
-                                   d + "/model", "--port", str(self.port)], stderr=self.err, cwd=os.path.dirname(serve),
-                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1"))
+                                   d + "/model", "--port", str(self.port), *args], stderr=self.err, cwd=os.path.dirname(serve),
+                                  env=dict(os.environ, FAKE_LOG=self.log, PYTHONDONTWRITEBYTECODE="1", **({"FAKE_OLD": "1"} if old else {}), **({"FAKE_NPU": "1"} if npu else {})))
+        if old:
+            return
         for _ in range(100):
             try:
                 socket.create_connection(("127.0.0.1", self.port), 1).close()
@@ -85,9 +118,13 @@ class Server:
                 time.sleep(0.05)
         sys.exit("serve_check: the server has not started")
 
+    @staticmethod
+    def said(turns, text):
+        return [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})] + [{"role": "user", "content": text}]
+
     def body(self, mark, stream, turns=()):
-        m = [t for q, a in turns for t in ({"role": "user", "content": q}, {"role": "assistant", "content": a})]
-        return json.dumps({"messages": m + [{"role": "user", "content": "[%s]" % mark}], "stream": stream}).encode()
+        return json.dumps(dict({"messages": self.said(turns, "[%s]" % mark), "stream": stream},
+                               **({"tools": TOOLS} if mark.startswith("call") else {}))).encode()
 
     def ask(self, *a, **k):
         """answer(), or what went wrong."""
@@ -96,10 +133,12 @@ class Server:
         except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
             return "no answer: %r" % e
 
-    def answer(self, mark, stream=True, turns=()):
-        """The whole answer to a question with this mark."""
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request("POST", "/v1/chat/completions", self.body(mark, stream, turns), {"Content-Type": "application/json"})
+    def answer(self, mark, stream=True, turns=(), who="127.0.0.1"):
+        """The whole answer to a question with this mark (who: the client's address, and after a / its "user")."""
+        at, _, user = who.partition("/")
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30, source_address=(at, 0))
+        c.request("POST", "/v1/chat/completions", json.dumps(dict(json.loads(self.body(mark, stream, turns)), user=user)),
+                  {"Content-Type": "application/json"})
         b = c.getresponse().read().decode()
         c.close()
         if not stream:
@@ -107,8 +146,43 @@ class Server:
         return "".join(json.loads(l[6:])["choices"][0]["delta"].get("content", "") for l in b.split("\n")
                        if l.startswith("data: {"))
 
+    def settings(self, mark, **fields):
+        """What the engine got with a request of these fields (temperature, top-p, min-p, top-k, two penalties, seed), or
+        the status of a refusal."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/v1/chat/completions", json.dumps(dict(json.loads(self.body(mark, False)), **fields)),
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        if r.status != 200:
+            return r.status
+        for _ in range(100):        # (the stand-in writes its line after the answer's end)
+            line = [x.split()[3] for x in open(self.log) if x.startswith(mark + " ")]
+            if line:
+                return struct.unpack("<fffIffQ", bytes.fromhex(line[0])) if line[0] != "none" else "none"
+            time.sleep(0.02)
+
+    def types(self, text, turns, who):
+        """Whether a question that is being typed by this one was read ("busy": it was not)."""
+        at, _, user = who.partition("/")
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30, source_address=(at, 0))
+        c.request("POST", "/v1/chat/completions", json.dumps({"typing": True, "user": user, "messages": self.said(turns, text)}),
+                  {"Content-Type": "application/json"})
+        told = json.loads(c.getresponse().read())
+        c.close()
+        return "busy" if told.get("busy") else told.get("read", 0) > 0
+
+    def where(self, mark):
+        """How the engine got the question with this mark: "keep" or "whole", and its talk's number."""
+        for _ in range(100):        # (the stand-in writes its line after the answer's end)
+            line = [l.split() for l in open(self.log) if l.startswith(mark + " ")]
+            if line:
+                return line[-1][2], int(line[-1][4])
+            time.sleep(0.02)
+
     def leave(self, mark, how, after, stream=True, turns=()):
-        """Asks and leaves after so many seconds: how = "rst" or "fin"."""
+        """Asks and leaves after so many seconds: how = "rst" or "fin" ("stay": it does not, but takes nothing either)."""
         try:
             s = socket.create_connection(("127.0.0.1", self.port), 5)
         except OSError:
@@ -116,6 +190,8 @@ class Server:
         b = self.body(mark, stream, turns)
         s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
         time.sleep(after)
+        if how == "stay":
+            return s
         if how == "rst":
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         s.close()
@@ -180,8 +256,37 @@ def main():
     ts = [threading.Thread(target=client, args=(k,)) for k in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
     s.close()
-    # an engine that is deaf: the server ends, nobody gets the rest of that answer
+    # a long answer that nobody takes any more
+    s = Server(serve, client_s=1)
+    for n, (what, stream, how) in enumerate((w, t, h) for w, t in (("long", True), ("long", False), ("call", True), ("call", False))
+                                            for h in ("rst", "fin")):
+        m = "%s-%d" % (what, n)
+        s.leave(m, how, PROMPT_S + 30 * TOKEN_S, stream)
+        right("after a %s answer left, stream %s" % (what, stream), "then-%d" % n, s.ask("then-%d" % n))
+        sent = [int(l.split()[1]) for l in open(s.log) if l.startswith(m + " ")]
+        if not sent or sent[0] > 200:
+            bad.append("%s, stream %s, a %s answer: the engine went on, %r tokens of %d" % (how, stream, what, sent, LONG[b"long"][0]))
+    # a long text whose reader is gone; the chat with it goes on later: nothing is known of where its tokens lie
+    for n, (stream, how) in enumerate((t, h) for t in (True, False) for h in ("rst", "fin")):
+        t = time.time()
+        s.leave("read-%d" % n, how, 0.2, stream)
+        right("after a text that nobody waits for, stream %s, %s" % (stream, how), "past-%d" % n, s.ask("past-%d" % n, True, [("[read-%d]" % n, "so")]))
+        if time.time() - t > 5:
+            bad.append("%s while a text is read, stream %s: the next waited for %.0f s" % (how, stream, time.time() - t))
+        if [l.split()[2] for l in open(s.log) if l.startswith("past-%d " % n)] != ["whole"]:
+            bad.append("after a text that was not read to its end: %r" % open(s.log).read()[-200:])
+    t, c = time.time(), s.leave("flood-1", "stay", PROMPT_S + 0.5)
+    right("after one that takes nothing", "dry", s.ask("dry"))
+    if time.time() - t > 15:
+        bad.append("one that takes nothing: the next waited for %.0f s" % (time.time() - t))
+    c.close()
+    s.close()
+    # an engine that reads a text longer than the server waits for one that does not stop: the others get their answers
     s = Server(serve, left_s=1)
+    s.leave("solid-1", "rst", 0.1)
+    ts = [threading.Thread(target=lambda m=m: right("after a text that is read to its end", m, s.ask(m))) for m in ("wait-1", "wait-2")]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    # one that is deaf: the server ends, nobody gets the rest of that answer
     s.leave("deaf-1", "rst", 0.03)
     got = s.ask("after-deaf")
     if not got.startswith("no answer"):
@@ -191,7 +296,101 @@ def main():
         if s.p.poll() is None:
             bad.append("a deaf engine: the server goes on")
     s.close()
-    print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked")
+    # the same with the NPU: nobody kills the engine, whatever it does, and the server says so
+    s = Server(serve, left_s=1, npu=True)
+    s.leave("deaf-2", "rst", 0.03); time.sleep(2.5)
+    e = subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()
+    if s.p.poll() is not None or not e:
+        bad.append("a deaf engine with the NPU: it has been killed")
+    if "is left alone" not in open(s.err.name).read():
+        bad.append("a deaf engine with the NPU: not a word about it")
+    [os.kill(int(x), signal.SIGKILL) for x in e]
+    s.close()
+    # how the tokens are drawn
+    f = lambda *v: struct.unpack("<fffIffQ", struct.pack("<fffIffQ", *v))
+    s = Server(serve)
+    for n, (fields, want) in enumerate((
+            ({}, f(0, .95, 0, 20, 0, 0, 0)), ({"temperature": 0, "seed": 3}, f(0, .95, 0, 20, 0, 0, 3)),
+            (dict(temperature=.7, top_p=.8, top_k=5, min_p=.1, seed=7, presence_penalty=1, frequency_penalty=-.5), f(.7, .8, .1, 5, 1, -.5, 7)),
+            (dict(temperature=1, top_p=None, top_k=-1, min_p=None, seed=-1), f(1, .95, 0, 0, 0, 0, (1 << 64) - 1)),
+            ({"temperature": "1"}, 400), ({"temperature": -1}, 400), ({"temperature": True}, 400), ({"temperature": float("nan")}, 400),
+            ({"top_p": 2}, 400), ({"top_k": 1.5}, 400), ({"seed": 1.5}, 400), ({"presence_penalty": 3}, 400))):
+        got = s.settings("draw-%d" % n, **fields)
+        if got != want:
+            bad.append("the settings of %r: %r in place of %r" % (fields, got, want))
+    s.close()
+    s = Server(serve, args=("--temp", "0.5", "--top-k", "3"))
+    a, b, c = s.settings("own-1"), s.settings("own-2"), s.settings("own-3", temperature=0)
+    if a[:6] != f(.5, .95, 0, 3, 0, 0, 0)[:6] or a[:6] != b[:6] or a[6] == b[6] or c[0] != 0:
+        bad.append("the server's own settings: %r, %r, at temperature 0 %r" % (a, b, c))
+    s.close()
+    # several conversations that take turns
+    for places in (3, 2, 1):
+        s = Server(serve, args=("--talks", str(places)))
+        said, at = {k: [] for k in "abc"}, {}
+        for turn in range(3):
+            for k in "abc":
+                m = "talk-%s-%d" % (k, turn)
+                got = s.ask(m, True, said[k])
+                right("%d places, chats that take turns" % places, m, got)
+                said[k].append(("[%s]" % m, got))
+                want = ("keep", at[k]) if turn and places == 3 else "whole"
+                now = s.where(m)
+                if now != want and now[0] != want:
+                    bad.append("%d places, %s: %r in place of %r" % (places, m, now, want))
+                at[k] = now[1]
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=30)
+        c.request("GET", "/health")
+        got = json.loads(c.getresponse().read())["kept"]; c.close()
+        s.err.seek(0)
+        said, n = s.err.read(), min(places, 3)
+        if got["talks"] != n or got["mib"] != (got["tokens"] * ROW + n * SNAP) >> 20 or not got["tokens"]:
+            bad.append("%d places, what is kept after nine questions: %r" % (places, got))
+        if ("%d chats kept: %d tokens, %d MiB" % (n, got["tokens"], got["mib"]) in said) != (places > 1) or (" given up for this one" in said) != (places == 2):
+            bad.append("%d places, the log on what is kept: %r" % (places, said[-300:]))
+        s.close()
+    # a question that is being typed, beside the chats of others
+    for a, b, c in (("127.0.0.2", "127.0.0.3", "127.0.0.4"), ("127.0.0.2/a", "127.0.0.2/b", "127.0.0.2/c")):
+        s = Server(serve, args=("--talks", "2"))
+        got = s.answer("typed-a", False, (), a)
+        told = [s.types("[typed-x] one two", [], b), s.types("[typed-y] one two", [], c), s.types("[typed-z] one two", [], a)]
+        if told != [True, "busy", True]:
+            bad.append("typed beside the chats of others in 2 places: %r" % told)
+        right("the chat of another one", "typed-b", s.ask("typed-b", True, [("[typed-a]", got)], a))
+        s.close()
+    a, b = "127.0.0.2", "127.0.0.3"
+    long = lambda n: [("word " * n, "fine")]
+    s = Server(serve, args=("--talks", "3"))                # its own chat, which the engine has given up for a's
+    mine = long(1200) + [("[typed-d]", s.answer("typed-d", True, long(1200), b))]
+    s.answer("alone-d", True, long(400), a)
+    told = [s.types("[typed-e] one two", mine, b), s.types("[typed-e] one two three", mine, b)]
+    if told != [False, "busy"] or "typed-e" in open(s.log).read():
+        bad.append("typed in a chat that is gone, without room for all of it: %r" % told)
+    s.close()
+    s = Server(serve, args=("--talks", "2"))                # a's chat is not among the last two that were used
+    s.answer("typed-f", True, long(400), a); s.answer("typed-g", True, (), b); s.answer("typed-h", True, (), b)
+    told = s.types("one two", long(600), b)
+    if told != "busy":
+        bad.append("typed without room beside an older chat of another one: %r" % told)
+    s.close()
+    s = Server(serve, args=("--talks", "2"))                # signs of more than a token
+    s.answer("typed-i", True, long(790), a)
+    told = [s.types("\U0001f600" * 190 + " one", [], b), s.types("\u0436" * 190 + " one", [], b)]
+    if told != ["busy", True]:
+        bad.append("typed signs, room for five hundred tokens: %r" % told)
+    s.close()
+    # an engine that does not know the flags of its requests
+    s = Server(serve, old=True)
+    try:
+        rc = s.p.wait(20)
+    except subprocess.TimeoutExpired:
+        rc = None
+        s.p.kill()
+    s.err.seek(0)
+    said = s.err.read()
+    if rc != 1 or "older" not in said or "Traceback" in said:
+        bad.append("an engine older than the server: exit code %r, %r" % (rc, said[-200:]))
+    print("\n".join(bad[:40]) if bad else "serve_check: every answer went to the one who had asked, and as asked")
     sys.exit(1 if bad else 0)
 
 

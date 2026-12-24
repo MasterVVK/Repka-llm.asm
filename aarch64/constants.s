@@ -113,6 +113,8 @@
                                                 // blocks: a --mtp-spec pass of up to 8
                                                 // tokens rewrites no slot of a kept one)
         .equ QSA_G,             8               // tokens of a group of the prompt (q35_prefill)
+        .equ AH_G,              32              // the same with an f16 cache (attnh.s), a multiple
+                                                // of QSA_G: the rows of the picks' buffers
         .equ Q4F_SIG,           1               // DeltaNet's output gate is sigmoid(z)
         .equ Q4F_PLE,           2
         .equ Q4F_QSA,           4
@@ -328,6 +330,30 @@
         .equ PF_STEP_MIX,       4               // A76 (tp_for_steps)
         .endif
 
+// --- The talks of --serve (talks.s) ---
+        .equ SLOT_LAST, 0                       // srv_slot: after the last prompt,
+        .equ SLOT_PREV, 1                       // before it or in the middle of it,
+        .equ SLOT_SYS,  2                       // before the first turn of a user
+        .equ SRV_SLOTS, 3
+        .equ TALKS_MAX, 16                      // --talks: at most
+        .equ SRV_PART,  18                      // the bit of a request's flags that says:
+                                                // a part of a question
+        .equ TK_SLOT,   0                       // a talk's record: srv_slot
+        .equ TK_TOKS,   (16 * SRV_SLOTS)        // srv_toks
+        .equ TK_LIVE,   (TK_TOKS + 8)           // srv_live_n
+        .equ TK_ALL,    (TK_TOKS + 16)          // srv_all_n
+        .equ TK_MFROM,  (TK_TOKS + 24)          // srv_mfrom
+        .equ TK_PART,   (TK_TOKS + 32)          // srv_part
+        .equ TK_NO,     (TK_TOKS + 40)          // its number (0: no talk)
+        .equ TK_K,      (TK_TOKS + 48)          // its rows: K's, V's
+        .equ TK_V,      (TK_TOKS + 56)
+        .equ TK_QK,     (TK_TOKS + 64)          // its blocks' keys
+        .equ TK_LEVEL,  (TK_TOKS + 72)          // the level and the request when it
+        .equ TK_USED,   (TK_TOKS + 80)          // was used last
+        .equ TK_ASKED,  (TK_TOKS + 88)          // tk_asked of its last prompt
+        .equ TK_COMMON, (TK_TOKS + 96)          // its tokens that the prompt begins with
+        .equ TK_SZ,     (TK_TOKS + 112)
+
 // --- Runtime context (g_ctx) ---
         .equ CTX_MMAP_BASE,     0
         .equ CTX_MMAP_SIZE,     8
@@ -480,12 +506,29 @@
         .equ XS_EL,     384             // xs_early: the layer it reads for, 0: none,
         .equ XS_ET,     392             // the prompt's tokens whose experts it has looked
         .equ XS_EN,     400             // at, the experts read (xs_eord)
+        .equ XS_NPUN,   408             // xs_npu: experts that ran on the NPU, for the report
         .equ XS_STSZ,   448
 
 // adrp + add for a symbol in a static executable
         .macro ADR_L reg, sym
         adrp    \reg, \sym
         add     \reg, \reg, :lo12:\sym
+        .endm
+
+// g_ktab for the next matmul job: the LM head's kernels (Q6_K rows in v7 files
+// with Q4F_LMH6; with KT_LMH_FILE there is no copy of them, matmulq6.s).
+// Clobbers x9, x10.
+        .equ KT_LMH_FILE, 320
+        .equ LMX_Q8,    1               // lmh_call: the kernel's x: q8_xq, q8_xs
+        .equ LMX_Q8B,   2               // these and q6h2's second
+        .equ LMX_HN3,   3               // hn_xq's first 3
+        .equ LMX_HN4,   4               // its first 4
+        .equ LMX_HN5,   5               // its fifth alone
+        .macro SET_KTAB_LMH
+        ADR_L   x9, g_lmh_kt
+        ldr     x10, [x9]
+        ADR_L   x9, g_ktab
+        str     x10, [x9]
         .endm
 
 // R16 rd, layer, off, tmp: rd = the layer's BF16 rows from q4_rows_bf16 (q4.s)
@@ -635,7 +678,19 @@
         fdiv    \out\().4s, \out\().4s, v1.4s
         .endm
 
-// aq_st (attnpass.s): the attention of a pass of --mtp-spec
+// smp_cfg (sample.s): how the next token is drawn; a request of --serve brings
+// the same bytes
+        .equ SMP_TEMP,  0               // f32 temperature (0: the largest logit)
+        .equ SMP_TOPP,  4               // f32 --top-p
+        .equ SMP_MINP,  8               // f32 --min-p
+        .equ SMP_TOPK,  12              // u32 --top-k (0: SMP_KMAX)
+        .equ SMP_PRES,  16              // f32 --presence-penalty
+        .equ SMP_FREQ,  20              // f32 --frequency-penalty
+        .equ SMP_SEED,  24              // u64 --seed
+        .equ SMP_SZ,    32
+        .equ SMP_KMAX,  256             // top-k at most
+
+// aq_st (attnpass.s, attnh.s): the tokens of a pass whose attention runs together
         .equ AQ_NB,     0               // blocks of 4 rows in the union of its tokens' rows
         .equ AQ_NW,     8               // words of 16 of them
         .equ AQ_BL,     16              // u32 [AQ_NB] their first rows (0: the cache in order)
@@ -646,8 +701,10 @@
         .equ AQ_BM,     56              // u64 [tokens][AQ_WS] a bit per row of the union: its own
         .equ AQ_BR,     64              // u32 [tokens][AQ_WS] how many of them before the word
         .equ AQ_WS,     72
-        .equ AQ_N,      80              // u64 [QSA_G] rows of each token
-        .equ AQ_ST,     (AQ_N + 8 * QSA_G)
+        .equ AQ_B0,     80              // the first token's row in buf_dnb, buf_batt
+        .equ AQ_LAYER,  88              // the layer (attnh.s)
+        .equ AQ_N,      96              // u64 [AH_G] rows of each token
+        .equ AQ_ST,     (AQ_N + 8 * AH_G)
 
         .ifndef PF4                     // the prefetch distance of the GEMV copies for four or
         .equ    PF4, 512                // more A76 (bytes of weights ahead): 512 by the board's

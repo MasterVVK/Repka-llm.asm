@@ -17,7 +17,7 @@ ASK = re.compile(r"^ask: (.+?): (.*); prompt (\d+) tokens \((\d+) known[^)]*\) i
 READ = re.compile(r"experts: read (\d+) of (\d+) for the prompt, (\d+) of (\d+) for the answer")
 rows = []
 for d in o.dir:
-    samples = [l.split() for l in open(d + "/samples.txt")][1:]
+    samples = [l.split() for l in open(d + "/samples.txt", errors="replace") if l.strip() and "\0" not in l][1:]      # (a board that lost its power leaves zeros)
     for name in dict.fromkeys(s[1] for s in samples):
         text = open(f"{d}/{name}.txt", errors="replace").read()
         asked = [m.groups() for m in map(ASK.match, text.splitlines()) if m]
