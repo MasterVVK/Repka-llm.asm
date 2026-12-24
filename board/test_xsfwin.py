@@ -9,12 +9,13 @@ this host with sensors of its own.
 """
 import itertools, re, json, os, shutil, signal, struct, subprocess, sys, time, urllib.request, zlib
 from fakeboard import Board, Window, run_all
+os.environ["OPTANE_DEV"] = "/dev/null"         # no NVMe disk: every command is answered at once (optane.py)
 
 WORK, QEMU, ENGINE, PLE, PREFIX, REF, MODEL, RECIPE, SUMS = (os.path.abspath(p) for p in sys.argv[1:10])
 ONLY, HERE = sys.argv[10:], os.path.dirname(os.path.abspath(__file__))
 MMC = "[  200.000000] mmc0: running CQE recovery\n"
 NUMBER = itertools.count()
-NAMES = ["xsfwin.sh", "guard.sh", "ask.py", "window.conf", "ask.json", "asm-llm-xs"]
+NAMES = ["xsfwin.sh", "guard.sh", "ask.py", "optane.py", "window.conf", "ask.json", "asm-llm-xs"]
 
 
 class Full(Window):
@@ -22,7 +23,8 @@ class Full(Window):
 
     def __init__(self, name):
         super().__init__(WORK, name)
-        for f in NAMES[:3]: shutil.copy(os.path.join(HERE, f), self.pkg)
+        for f in NAMES[:4]: shutil.copy(os.path.join(HERE, f), self.pkg)
+        self.a.link()
         with open(self.pkg + "/asm-llm-xs", "w") as f: f.write(f'#!/bin/bash\nexec {QEMU} -cpu max {ENGINE} "$@"\n')
         os.chmod(self.pkg + "/asm-llm-xs", 0o755)
         self.a.disk("/dev/nvme0n1p1 ext4", 1, "259:1")
@@ -31,10 +33,10 @@ class Full(Window):
         first = json.load(open(REF))[0]
         self.ref = [dict(first, n=3, answer=list(first["answer"])), dict(first, name="again", n=2)]
         self.what = dict(DENSE=PREFIX + ".dense.asmbin", XS0=PREFIX + ".xs0", XS1=PREFIX + ".xs1", PLE=PLE, ASK="ask.json", XSMEM=107, KEEP=11,
-                         LOAD_RATE=1000, LOAD_BYTES=300000000, MEM=2000, RUNS="(plain one)", run_plain="()", run_one="(--xs-threads 1)")
+                         LOAD_RATE=1000, LOAD_BYTES=300000000, MEM=2000, LINK_OK=1, RUNS="(plain one)", run_plain="()", run_one="(--xs-threads 1)")
         self.what["SIZES"] = '"' + " ".join(f"{os.path.getsize(self.what[f])} {self.what[f]}" for f in ("DENSE", "XS0", "XS1", "PLE")) + '"'
-        cpu = 4 + 4 * (next(NUMBER) % (os.cpu_count() // 4 - 1))                 # four of its own for each case
-        self.conf.update(MNT0="/optane", AWAKE="devices/platform/fe2e0000.mmc", ANSWERS=70, A76=f"{cpu}-{cpu + 3}")
+        sets = os.environ.get("CPU_SETS", " ".join(f"{c}-{c + 3}" for c in range(4, os.cpu_count() - 3, 4))).split(); cpus = sets[next(NUMBER) % len(sets)]         # four of its own for each case
+        self.conf.update(MNT0="/optane", AWAKE="devices/platform/fe2e0000.mmc", ANSWERS=70, A76=cpus, THREADS=min(4, 1 - eval(cpus)))
 
     more, names = (), NAMES
 
@@ -80,6 +82,20 @@ exec bash -c "$*"''')
 CASES = {}
 def case(f): CASES[f.__name__] = f; return f
 @case
+def link_slow(c): c.a.link(1, 128); c.start(); return c.finish(2, ["at the start: the disk: on the bus, .*link 2.5 GT/s x1, MaxPayload 128/128", "the Optane's link is not as after a boot"])
+@case
+def link_down(c):                               # the link has become slower during a run, the disk answers: the run ends, no other one is begun
+    c.what["RUNS"] = "(plain more)"; c.what["run_more"] = c.what["run_plain"]; c.during(lambda: c.a.link(1, 128, 1, 0x41, True, (0, 15, 255, 3, 255, 255, 0)), 0.5, "plain")
+    return c.finish(3, ["the port's counters set to 0: ", "plain: rc 0 in", "plain: the disk: .*link 2.5 GT/s x1.*Receiver Error 255.", "plain: the Optane or its link is not as at the start: no other run"])
+@case
+def disk_silent(c):                             # the disk does not answer, the kernel says nothing yet
+    c.conf["SILENT"] = 3; c.during(c.a.silent, 0.5, "plain")
+    return c.finish(3, ["STOP .*the Optane has not answered for [4-9] s"])
+@case
+def link_lost(c):                               # the disk goes while a run reads: the state of the link is in the log
+    c.during(lambda: (c.a.link(1, 128, 1, 0x41, False, (0, 15, 255, 3, 255, 255, 0)), c.a.klines("[  900.000000] nvme nvme0: controller is down; will reset: CSTS=0xffffffff, PCI_STATUS=0x10\n")), 0.5, "plain")
+    return c.finish(3, ["at the start: .*link 8 GT/s x1, MaxPayload 256/256; .*; the disk", "STOP .*controller is down", "at the end: the disk: NOT on the bus, driver's state dead; .*RxErr BadTLP, errors on lane mask 0x1; .*SYNC Header Error 15., Receiver Error 255."])
+@case
 def ok(c): c.start(); return c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be", "one: ask: again: all 2 tokens as .*known", "one: ask: .* 2 of 2 as they", "plain: the eMMC was read at 0 MB/s at most; anon [0-9]+ file", "every answer is that of", "memory.max 2097152000, memory.swap.max 0"])
 @case
 def from0(c):                                   # a prompt that goes on from the last answer, and the same from position 0
@@ -94,6 +110,15 @@ def other_token(c): c.ref[0]["answer"][1] += 1; c.start(); return c.finish(1, ["
 def other_logits(c): c.ref[1]["logits_md5"] = "0" * 32; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(1, ["again: all 2 tokens as they have to be, OTHER LOGITS", "not as they have to be: plain"])
 @case
 def only_told(c): c.ref[0]["answer"][1] += 1; c.ref[0]["strict"] = False; c.what["RUNS"] = "(plain)"; c.start(); return c.finish(0, ["p6: other tokens from number 1 of 3.*only to be told", "every answer is that of"])
+@case
+def whole_talk(c):                              # a talk on its own answers, longer than the reference's; the next run has to be as the first
+    c.ref = [dict(c.ref[0], answer=c.ref[0]["answer"][:3], n=5), dict(name="on", prompt=[1286], answer=[], n=4, goes_on=True, same="on.json")]; c.start()
+    return c.finish(0, ["plain: ask: p6: 5 tokens, all 3 tokens as they have to be, logits as they have to be", "plain: ask: on: 4 tokens, kept in on.json; prompt 12 tokens [(][1-9][0-9]* known[)]",
+                        "one: ask: on: 4 tokens, as on.json; prompt 12 tokens", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+@case
+def other_talk(c):
+    c.ref += [dict(name="on", prompt=[1286], answer=[], n=4, goes_on=True, same="on.json"), dict(name="off", prompt=[1286, 5], answer=[], n=4, same="on.json")]; c.what["RUNS"] = "(plain)"; c.start()
+    return c.finish(1, ["on: 4 tokens, kept in on.json", "off: 4 tokens, NOT AS on.json: [0-4] tokens alike of 4, other logits", "plain: ask: .* 3 of 4 as they", "not as they have to be: plain"])
 @case
 def in_memory(c):                               # no store of experts: the whole small model in memory, one run on CPUs of its own
     a, b = (int(x) for x in c.conf["A76"].split("-"))
@@ -140,6 +165,13 @@ def logits_other(c):
     c.ref = [p6, {"as": "p6.f32", **more}, dict(more, near=["p6.f32", 1e-9])]; c.what["RUNS"] = "(plain)"; c.start()
     return c.finish(1, ["more: .*NOT THE LOGITS OF p6.f32", "more: .*TOO FAR: KL [0-9.e+-]+ from p6.f32", "plain: ask: .* 1 of 3 as they", "not as they have to be: plain"])
 @case
+def no_logits(c):                               # one run by its tokens alone, as every day: that engine is not asked for logits
+    said = c.d + "/args.txt"; open(c.pkg + "/asm-llm-xs", "w").write(f'#!/bin/bash\necho "$*" >> {said}\nexec {QEMU} -cpu max {ENGINE} "$@"\n')
+    c.ref = [dict(c.ref[0], same="p6.json"), dict(c.ref[1], same="again.json")]; c.what["nologits_one"] = 1; c.start()
+    bad = c.finish(0, ["plain: ask: p6: all 3 tokens as they have to be, logits as they have to be, kept in p6.json", "one: ask: p6: all 3 tokens as they have to be, as p6.json; prompt", "one: ask: .* 2 of 2 as they", "every answer is that of"])
+    had = ["--dump-logits" in l for l in open(said)]
+    return bad + ([] if had == [True, False] else [f"asked for logits: {had}"])
+@case
 def fresh(c):                                   # one run as the disk is, one with it awake; the table is new to both; other questions for one
     disk = os.environ.get("PLE_ON_DISK")        # (a tmpfs keeps its pages)
     if disk: c.what["SIZES"] = c.what["SIZES"].replace(PLE, disk); c.what["PLE"] = disk
@@ -155,7 +187,7 @@ def fresh(c):                                   # one run as the disk is, one wi
 def talk(c, port=0):                            # a page and the model behind it, for 25 s
     port += 8300 + os.getpid() % 500
     for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
-    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.names = ["xsfwin.sh", "guard.sh", "optane.py", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
     c.what.update(TALK=port, TALK_FOR=25, RUNS="(plain)"); c.conf.pop("ANSWERS"); got = []
     def say():
         url = f"http://127.0.0.1:{port}"
@@ -173,7 +205,7 @@ def talk_uutils(c):                             # the Repka's timeout has anothe
 @case
 def talk_fails(c):                              # the engine does not start: that is not the end of the time
     for f in ("chat.py", "chat.html", "../scripts/serve.py"): shutil.copy(os.path.join(HERE, f), c.pkg)
-    c.names = ["xsfwin.sh", "guard.sh", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
+    c.names = ["xsfwin.sh", "guard.sh", "optane.py", "chat.py", "chat.html", "serve.py", "window.conf", "asm-llm-xs"]
     c.a.exe("timeout", '/usr/bin/timeout "$@"; exit 125'); c.what.update(TALK=9300 + os.getpid() % 500, TALK_FOR=25, RUNS="(plain)", run_plain="(--xs-keep 5000)"); c.conf.pop("ANSWERS"); c.start()
     return c.finish(1, ["not as they have to be: plain"])
 @case
@@ -365,4 +397,4 @@ def family(pid):                                # a process and those it has sta
     return out
 
 os.makedirs(WORK, exist_ok=True)
-run_all(Full, CASES, ONLY, workers=5)
+run_all(Full, CASES, ONLY, workers=int(os.environ.get("AT_ONCE", 5)))

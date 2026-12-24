@@ -133,7 +133,8 @@
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
         .global xs_opt_awake, xs_awake, xs_fail, xs_load, xs_opt_idle, xs_idle
-        .global xs_parse_cpus, xs_warm, xs_gone
+        .global xs_opt_npu, xs_npu
+        .global xs_parse_cpus, xs_warm, xs_gone, xs_victim, xs_unpin, xs_drain
 
 // void xs_open(void): for a model whose experts are in store files: the files
 // of --xs and --xs2 checked against it, memory for --xs-mem MiB of experts, the
@@ -236,6 +237,8 @@ xs_open:
         cmp     x9, #0
         csel    x9, x10, x9, eq
         lsl     x9, x9, #20
+        ADR_L   x10, xt_st                      // (XT_MEM: xshare.s)
+        str     x9, [x10]
         udiv    x26, x9, x24
         cmp     x26, x25
         csel    x26, x26, x25, lo
@@ -259,8 +262,11 @@ xs_open:
         ccmp    x26, x25, #2, hi                // (#2: as if all had one)
         b.hs    151f
         XSERR   xs_m_keep
-151:
-        lsr     x9, x26, #2                     // read ahead: a quarter of them
+151:    mov     x0, x26                         // (--xs-share: fewer while a talk
+        mov     x1, x9                          // needs the memory, xshare.s)
+        bl      xt_open
+        str     x0, [x19, #XS_SLOTS]
+        lsr     x9, x1, #2                      // read ahead: a quarter of them
         mov     x10, #XS_WIN
         cmp     x9, x10
         csel    x9, x9, x10, lo
@@ -269,6 +275,9 @@ xs_open:
         mov     x9, #(XS_HUGE - 1)              // system has them set aside
         add     x27, x27, x9
         bic     x27, x27, x9
+        ADR_L   x9, xs_opt_share                // (these cannot go back in part)
+        ldr     x9, [x9]
+        cbnz    x9, 152f
         mov     x0, #0
         mov     x1, x27
         mov     x2, #PROT_RW
@@ -279,7 +288,7 @@ xs_open:
         SYSCALL SYS_mmap
         cmn     x0, #4096
         b.ls    16f
-        add     x0, x27, #XS_HUGE
+152:    add     x0, x27, #XS_HUGE
         bl      sys_mmap_anon
         cmn     x0, #4096
         b.ls    17f
@@ -449,10 +458,21 @@ xs_parse_cpus:
 9:      mov     x0, #0
         ret
 
-// noreturn xs_fail(const char *msg x1)
+// noreturn xs_fail(const char *msg x1): the end of the engine, but not in the
+// middle of a job of the NPU
 xs_fail:
         mov     x0, #2
         bl      write_cstr
+        bl      npu_quiet
+        .ifdef  XS_TEST_FAIL                    // tests: exit code 77: the job still runs
+        ADR_L   x9, npu_hgen
+        ADR_L   x10, npu_hdone
+        ldr     w9, [x9]
+        ldr     w10, [x10]
+        mov     x0, #77
+        cmp     w9, w10
+        b.ne    sys_exit_group
+        .endif
         mov     x0, #1
         b       sys_exit_group
 
@@ -613,7 +633,7 @@ xs_pread:
 // memory. Those that none of the last n passes used get the scores that they had
 // at the start, by popularity, and the most popular ones that are missing take
 // the slots of the least popular ones, until all are right or a request comes
-// (srv_waiting). Only from the first disk; no report counts these reads.
+// (srv_waits). Only from the first disk; no report counts these reads.
 xs_idle:
         ADR_L   x9, xs_opt_idle
         ldr     x10, [x9]
@@ -680,7 +700,7 @@ xs_idle:
         ldr     s1, [x9, x23, lsl #2]
         fcmp    s0, s1
         b.ge    8f                              // all in memory are as good
-6:      bl      srv_waiting
+6:      bl      srv_waits
         cbnz    x0, 8f
         ADR_L   x9, xs_dev                      // one expert under way at most when
         ldr     x10, [x9, #XD_HEAD]             // the next is asked for
@@ -895,6 +915,9 @@ xs_io_main:
         add     sp, sp, #16
 55:     ldr     x3, [sp, #8]
         .endif
+        .ifdef  XS_TEST_FAIL
+        str     x12, [sp, #8]
+        .endif
         ldr     w0, [x20, #XD_FD]
         mov     x1, x26
         mov     x2, x27
@@ -923,6 +946,19 @@ xs_io_main:
         ldadd   x27, x10, [x9]
         mov     x10, #1
         ldaddl  x10, x11, [x23]
+        .ifdef  XS_TEST_FAIL                    // tests: after this request the disk fails,
+        ldr     x9, [sp, #8]                    // found out while the NPU is at a job
+        ldr     x10, =XS_TEST_FAIL
+        cmp     x9, x10
+        b.ne    4b
+        ADR_L   x9, npu_hgen
+        ADR_L   x10, npu_hdone
+56:     ldar    w11, [x9]
+        ldar    w12, [x10]
+        cmp     w11, w12
+        b.eq    56b
+        XSERR   xs_m_read
+        .endif
         b       4b
 8:      mrs     x25, cntvct_el0
 9:      ldaxr   w9, [x21]
@@ -980,6 +1016,16 @@ xs_gone:
         b       1b
 9:      ret
 
+// xs_head: xs_gone for the LM head, the file's last part (scripts/xs_plan.py).
+// x20 = g_ctx
+xs_head:
+        ADR_L   x9, g_lmh_ptr
+        ldr     x0, [x9]
+        ldp     x9, x10, [x20, #CTX_MMAP_BASE]
+        add     x9, x9, x10
+        sub     x1, x9, x0
+        b       xs_gone
+
 // xs_next: from page x0 on, x0 = the first page of the file that is not one of
 // xs_gone's and x1 = the end of its run, below x21 (x0 >= x21: none). Leaf, x9, x10.
 xs_next:
@@ -1019,15 +1065,13 @@ xs_small:
         lsr     x21, x21, #12                   // pages of the file
         cmp     x21, #(XS_PAGES >> 12), lsl #12
         b.hi    9f
-        ADR_L   x9, g_lmh_ptr                   // the LM head is the file's last part
-        ldr     x0, [x9]                        // (scripts/xs_plan.py)
-        ldp     x9, x10, [x20, #CTX_MMAP_BASE]
-        add     x9, x9, x10
-        sub     x1, x9, x0
-        bl      xs_gone
         .ifdef  XS_TEST_GONE                    // tests: whoever reads a row that has a
-        mov     x22, #0                         // copy, or the LM head, in the file is
-20:     lsr     x9, x22, #6                     // ended
+        ADR_L   x9, g_lmh_late                  // copy in the file is ended
+        ldr     x9, [x9]
+        cbnz    x9, 19f
+        bl      xs_head
+19:     mov     x22, #0
+20:     lsr     x9, x22, #6
         ADR_L   x10, xs_gones
         ldr     x9, [x10, x9, lsl #3]
         lsr     x9, x9, x22
@@ -1041,6 +1085,7 @@ xs_small:
         cmp     x22, x21
         b.lo    20b
         .endif
+        bl      xs_head
         ldr     x0, [x20, #CTX_EMB_PTR]
         ldr     x1, [x20, #CTX_VOCAB_SIZE]
         ADR_L   x9, g_emb_rs
@@ -1957,6 +2002,144 @@ xs_run:
         b.lo    1b
         ret
 
+// uint64 xs_npu(const uint32 *start x0, uint32 *list x1, uint64 l x2, uint64 n x3)
+// -> x0 = 1: the experts of xs_pass_open's pass have run, those with the most
+// tokens on the NPU (--xs-npu), or 0: none go there, the caller has xs_run.
+// nx_select (npux.s) chooses them by their tokens alone, so the outputs are the
+// same whatever was in memory. Every expert has its slot and its reads at once;
+// then two rounds of nx_run, each with units of the NPU and groups of the
+// threads side by side: first those whose rows are there, then the others, in the
+// turn of their reads: an item waits for its rows (xs_gu, xs_dn). When not every
+// expert can have a slot the layer stays on the threads (xs_run). A job that
+// fails ends the NPU's part (nx_run): its experts, then all, on the threads.
+        .equ XN_START,  80
+        .equ XN_SZ,     96
+xs_npu:
+        ADR_L   x9, xs_opt_npu
+        ldr     x9, [x9]
+        cbnz    x9, 1f
+        mov     x0, #0
+        ret
+1:      stp     x29, x30, [sp, #-XN_SZ]!
+        stp     x19, x20, [sp, #16]
+        stp     x21, x22, [sp, #32]
+        stp     x23, x24, [sp, #48]
+        stp     x25, x26, [sp, #64]
+        stp     x0, x1, [sp, #XN_START]
+        ADR_L   x19, xs_st
+        mov     x20, x2
+        mov     x21, x3
+        ldr     x22, [x19, #XS_PM]
+        mov     x0, x22
+        bl      xs_pass_ahead
+        ldr     x9, [x19, #XS_PQ]
+        cmp     x9, x22
+        b.lo    8f
+        ldp     x0, x1, [sp, #XN_START]
+        mov     x2, x20
+        bl      nx_select
+        cbz     x0, 9f
+        ADR_L   x0, xs_there                    // whose rows are there now? how
+        ldp     x10, x11, [x19, #XS_ROW]        // many are the NPU's?
+        ldr     x12, [x19, #XS_PORD]
+        ADR_L   x16, nx_sel
+        ldr     x9, [x19, #XS_NPUN]
+        mov     x13, x22
+2:      ldr     w14, [x12], #4
+        ldrb    w15, [x16, x14]
+        add     x9, x9, x15
+        ldr     w15, [x10, x14, lsl #2]
+        sub     w15, w15, #1
+        add     x15, x11, x15, lsl #XF_SHIFT
+        ldar    x15, [x15]
+        and     x15, x15, x15, lsr #32          // both parts' flags
+        strb    w15, [x0, x14]
+        subs    x13, x13, #1
+        b.ne    2b
+        str     x9, [x19, #XS_NPUN]
+        .if     XS_FLAGS != XS_ROW + 8
+        .error  "xs_npu: the row, the flags"
+        .endif
+        bl      nx_first
+        mov     x23, x0                         // units of the round
+        mov     x24, #1                         // 1: those there, 0: the others
+        mov     x25, #0                         // 1: the NPU failed
+3:      mov     x0, x25                         // the threads' part: its groups
+        bl      .Lxs_nsel
+        ldp     x0, x1, [sp, #XN_START]
+        ADR_L   x2, xs_psel
+        mov     x3, #1
+        bl      mo_order
+        mov     x26, x0
+        cbnz    x24, 4f
+        mov     x2, x0
+        ldr     x0, [x19, #XS_PORD]
+        mov     x1, x22
+        bl      mo_turn
+4:      mov     x0, x26
+        cbz     x23, 5f
+        mov     x1, x21
+        bl      nx_run
+        cbz     x0, 6f
+        mov     x25, #1                         // it failed: its units' experts
+        mov     x0, #2
+        bl      .Lxs_nsel
+        ADR_L   x0, xs_psel
+        bl      moe_own_sel
+        b       6f
+5:      cbz     x0, 6f
+        bl      moe_own_go
+6:      cbz     x24, 7f
+        mov     x24, #0
+        ldr     x0, [x19, #XS_PORD]
+        mov     x1, x22
+        bl      nx_rest
+        cmp     x25, #0
+        csel    x23, x0, xzr, eq
+        b       3b
+7:      ADR_L   x0, xs_psel                     // (xs_pass_open wants zeros)
+        ldr     x12, [x19, #XS_PORD]
+        mov     x13, x22
+71:     ldr     w14, [x12], #4
+        strb    wzr, [x0, x14]
+        subs    x13, x13, #1
+        b.ne    71b
+        mov     x0, #0
+        mov     x1, x22
+        bl      xs_pass_done
+        mov     x0, #1
+        b       9f
+8:      mov     x0, #0
+9:      ldp     x25, x26, [sp, #64]
+        ldp     x23, x24, [sp, #48]
+        ldp     x21, x22, [sp, #32]
+        ldp     x19, x20, [sp, #16]
+        ldp     x29, x30, [sp], #XN_SZ
+        ret
+// xs_psel: 1 for the experts of the round (x24) that are not the NPU's (x0 = 0),
+// for all of them (1), for the NPU's (2)
+.Lxs_nsel:
+        ADR_L   x9, xs_psel
+        ADR_L   x10, xs_there
+        ADR_L   x11, nx_sel
+        ldr     x12, [x19, #XS_PORD]
+        mov     x13, x22
+        cmp     x0, #1
+        cset    w16, hi                         // nx_sel of those wanted
+1:      ldr     w14, [x12], #4
+        ldrb    w15, [x11, x14]
+        cmp     w15, w16
+        cset    w15, eq
+        cmp     x0, #1
+        csinc   w15, w15, wzr, ne
+        ldrb    w17, [x10, x14]
+        cmp     w17, w24
+        csel    w15, w15, wzr, eq
+        strb    w15, [x9, x14]
+        subs    x13, x13, #1
+        b.ne    1b
+        ret
+
 // void xs_early(uint64 start x0): q35_prefill, when a pass of a prompt has its
 // rows of buf_mbxb, the experts' input (x19 = g_ctx, x20 the prompt's end, x22
 // the model's file, x24 the layer, x25, x26 the pass's first token and how
@@ -2136,7 +2319,20 @@ xs_report:
         mov     x0, #2
         ADR_L   x1, xs_m_r7
         bl      write_cstr
-        stp     xzr, xzr, [x19, #XS_CNT]
+        ldr     x1, [x19, #XS_NPUN]
+        cbz     x1, 2f
+        str     xzr, [x19, #XS_NPUN]
+        str     x1, [sp, #-16]!
+        mov     x0, #2
+        ADR_L   x1, xs_m_n1
+        bl      write_cstr
+        mov     x0, #2
+        ldr     x1, [sp], #16
+        bl      write_u64
+        mov     x0, #2
+        ADR_L   x1, xs_m_n2
+        bl      write_cstr
+2:      stp     xzr, xzr, [x19, #XS_CNT]
         stp     xzr, xzr, [x19, #XS_CNTP]
         str     xzr, [x19, #XS_WAITED]
         ldp     x19, x20, [sp, #16]
@@ -2146,6 +2342,8 @@ xs_report:
         .section .rodata
         .balign 8
 xs_magic: .ascii "ASMXST1\0"
+xs_m_n1: .asciz "[asm-llm] npu    : "
+xs_m_n2: .asciz " of the prompt's experts there, those with the most tokens of their layers\n"
 xs_1e6: .double 1000000.0
 xs_m_nouse: .asciz "[asm-llm] --xs: this model file has its experts itself\n"
 xs_m_none: .asciz "[asm-llm] this model's experts are in store files: give them with --xs (and --xs2)\n"
@@ -2192,6 +2390,7 @@ xs_opt_keep: .skip 8                            // --xs-keep: the experts that s
 xs_opt_rate: .skip 8                            // --load-rate, MB/s (0: no limit)
 xs_opt_awake: .skip 8                               // --xs-awake, ms (0: never)
 xs_opt_idle: .skip 8                             // --xs-idle
+xs_opt_npu: .skip 8                             // --xs-npu
 xs_due: .skip 8                                 // xs_pace: ns, when the bytes read were due
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
@@ -2199,6 +2398,7 @@ xs_late: .skip XS_NMAX * 4
 xs_pord: .skip XS_NMAX * 4                       // a prompt's pass: its experts, in turn
 xs_eord: .skip XS_NMAX * 4                       // xs_early: the layer's experts read, in turn
 xs_psel: .skip XS_NMAX                           // xs_run: 1: those that fn runs now
+xs_there: .skip XS_NMAX                         // xs_npu: 1: the expert's rows are there
         .balign 64
 xs_gones: .skip XS_PAGES / 8                    // xs_gone: a bit for each page of the file
         .balign 4096

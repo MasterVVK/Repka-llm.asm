@@ -958,9 +958,11 @@ mpb_kv_put:
 
 // uint32 mtp_trunk_next(uint64 n x0) -> x0: the trunk's next token after
 // position n - 1 of the last q35_prefill (its streams in buf_mh): the final
-// mixer of that row (q4_pf_final), the LM head into buf_logits, the argmax
+// mixer of that row (q4_pf_final), the LM head into buf_logits, pick_token
 mtp_trunk_next:
-        stp     x29, x30, [sp, #-16]!
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
         bl      q4_pf_final
         ADR_L   x9, g_ctx
         ADR_L   x0, g_lmh_ptr
@@ -969,18 +971,14 @@ mtp_trunk_next:
         ldr     x2, [x9, #CTX_BUF_LOGITS]
         ldr     x3, [x9, #CTX_VOCAB_SIZE]
         ldr     x4, [x9, #CTX_DIM]
-        ADR_L   x9, g_lmh_wt
-        ldr     w10, [x9]
-        mov     x9, #40
-        mul     x10, x10, x9
-        ADR_L   x9, g_ktab
-        str     x10, [x9]
+        SET_KTAB_LMH
         bl      tp_matmul
         ADR_L   x9, g_ctx
         ldr     x0, [x9, #CTX_BUF_LOGITS]
-        ldr     x1, [x9, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
-        ldp     x29, x30, [sp], #16
+        mov     x1, x19
+        bl      pick_token
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
         ret
 
 // (uint32 x0, uint32 x1) mtp_trunk_next2(uint64 n x0): the trunk's next
@@ -988,8 +986,8 @@ mtp_trunk_next:
 // mixers (q4_pf_final; the first one's output kept, as the mixers' GEMVs
 // quantize into q8_xq), both rows quantized (q8_xq / q8_xs and h2_xq /
 // h2_xs), one job over the LM head's rows with the two-x GEMV (the weights
-// read once, each output that of the GEMV bit for bit: mtp_h2_item), the
-// argmax of each. Q6_K heads only (the caller checks g_lmh_wt = 5).
+// read once, each output that of the GEMV bit for bit: mtp_h2_item),
+// pick_token on each. Q6_K heads only (the caller checks g_lmh_wt = 5).
         .equ    H2_ROWS, 1024                   // LM head rows a pool item
 mtp_trunk_next2:
         stp     x29, x30, [sp, #-48]!
@@ -1050,13 +1048,13 @@ mtp_trunk_next2:
         lsr     x1, x1, #10
         bl      tp_for
         ldr     x0, [x19, #CTX_BUF_LOGITS]
-        ldr     x1, [x19, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        mov     x1, x20
+        bl      pick_token
         mov     x21, x0
         ADR_L   x9, h2_st
         ldr     x0, [x9]
-        ldr     x1, [x19, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+        add     x1, x20, #1
+        bl      pick_token
         mov     x1, x0
         mov     x0, x21
         ldr     x21, [sp, #32]
@@ -1075,15 +1073,11 @@ mtp_h2_item:
         cmp     x4, x10
         csel    x4, x4, x10, lo                 // r1
         ADR_L   x10, h2_kernels
-        ldr     x10, [x10, x1, lsl #3]
-        ADR_L   x0, g_lmh_ptr
-        ldr     x0, [x0]
-        ADR_L   x11, g_mm_delta
-        ldr     x11, [x11]
-        add     x0, x0, x11                     // the repacked head
+        ldr     x16, [x10, x1, lsl #3]
+        mov     x17, #LMX_Q8B
         ldr     x2, [x9, #CTX_DIM]
         ldr     x1, [x9, #CTX_BUF_LOGITS]
-        blr     x10
+        bl      lmh_call
         ldp     x29, x30, [sp], #16
         ret
 
@@ -1151,7 +1145,7 @@ mtp_trunk_nextn:
         add     x1, x1, #(H2_ROWS - 1)
         lsr     x1, x1, #10
         bl      tp_for
-        mov     x22, #0                         // the argmax of each
+        mov     x22, #0                         // the token of each
 4:      ldr     x0, [x19, #CTX_BUF_LOGITS]
         cbz     x22, 5f
         ADR_L   x9, hn_st
@@ -1160,8 +1154,8 @@ mtp_trunk_nextn:
         sub     x11, x22, #1
         mul     x10, x10, x11
         add     x0, x0, x10, lsl #2
-5:      ldr     x1, [x19, #CTX_VOCAB_SIZE]
-        bl      argmax_f32
+5:      add     x1, x20, x22
+        bl      pick_token
         ADR_L   x9, hn_tok
         str     x0, [x9, x22, lsl #3]
         add     x22, x22, #1
@@ -1208,17 +1202,14 @@ mtp_hn_item:
         ADR_L   x23, hn_st                      // x 1's (x 2's .. 4's a row of
         ldr     x23, [x23]                      // logits apart)
         lsl     x24, x10, #2
-        ADR_L   x25, g_lmh_ptr
-        ldr     x25, [x25]
-        ADR_L   x11, g_mm_delta
-        ldr     x11, [x11]
-        add     x25, x25, x11                   // the repacked head
         ADR_L   x11, hn_m
         ldr     x11, [x11]
         ADR_L   x12, h3_kernels
         ADR_L   x13, h4_kernels
         cmp     x11, #3
         csel    x12, x12, x13, eq
+        mov     x25, #LMX_HN3
+        cinc    x25, x25, ne                    // LMX_HN4
         ldr     x26, [x12, x1, lsl #3]          // the 3- or 4-x kernel
         mov     x27, #0                         // x 4's kernel, if any
         cmp     x11, #5
@@ -1230,23 +1221,25 @@ mtp_hn_item:
         add     x28, x19, #HN_SUB
         cmp     x28, x20
         csel    x28, x28, x20, lo
-2:      mov     x0, x25
-        mov     x1, x22
+2:      mov     x1, x22
         mov     x2, x21
         mov     x3, x19
         mov     x4, x28
         mov     x5, x23
         add     x6, x23, x24
         add     x7, x6, x24
-        blr     x26
+        mov     x16, x26
+        mov     x17, x25
+        bl      lmh_call
         cbz     x27, 3f
-        mov     x0, x25                         // x 4 on the same rows
-        add     x1, x23, x24, lsl #1
+        add     x1, x23, x24, lsl #1            // x 4 on the same rows
         add     x1, x1, x24
         mov     x2, x21
         mov     x3, x19
         mov     x4, x28
-        blr     x27
+        mov     x16, x27
+        mov     x17, #LMX_HN5
+        bl      lmh_call
 3:      mov     x19, x28
         cmp     x19, x20
         b.lo    1b
@@ -1930,12 +1923,7 @@ mtp_pq_head:
         ldr     x2, [x19, #CTX_BUF_LOGITS]
         ldr     x3, [x19, #CTX_VOCAB_SIZE]
         ldr     x4, [x19, #CTX_DIM]
-        ADR_L   x9, g_lmh_wt
-        ldr     w10, [x9]
-        mov     x9, #40
-        mul     x10, x10, x9
-        ADR_L   x9, g_ktab
-        str     x10, [x9]
+        SET_KTAB_LMH
         bl      tp_matmul
         ldr     x0, [x19, #CTX_BUF_LOGITS]
         ldr     x1, [x19, #CTX_VOCAB_SIZE]
@@ -2270,17 +2258,13 @@ mtp_pqx_item:
 pqx_go:
         sub     x10, x10, x3, lsl #2            // out[r0] at x10
         ADR_L   x11, pqx_kernels
-        ldr     x11, [x11, x1, lsl #3]
-        ADR_L   x0, g_lmh_ptr
-        ldr     x0, [x0]
-        ADR_L   x12, g_mm_delta
-        ldr     x12, [x12]
-        add     x0, x0, x12                     // the repacked head
+        ldr     x16, [x11, x1, lsl #3]
+        mov     x17, #LMX_Q8
         mov     x1, x10
         ADR_L   x9, g_ctx
         ldr     x2, [x9, #CTX_DIM]
         add     x4, x3, #4
-        br      x11
+        b       lmh_call
 
 // ---------------------------------------------------------------------------
 // The trunk's next tokens by PQ scores (--mtp-spec with --head-pq): the argmax
@@ -2784,12 +2768,7 @@ mtp_full_head:
         ldr     x2, [x9, #CTX_BUF_LOGITS]
         ldr     x3, [x9, #CTX_VOCAB_SIZE]
         ldr     x4, [x9, #CTX_DIM]
-        ADR_L   x9, g_lmh_wt
-        ldr     w10, [x9]
-        mov     x9, #40
-        mul     x10, x10, x9
-        ADR_L   x9, g_ktab
-        str     x10, [x9]
+        SET_KTAB_LMH
         bl      tp_matmul
         ADR_L   x9, g_ctx
         ldr     x0, [x9, #CTX_BUF_LOGITS]

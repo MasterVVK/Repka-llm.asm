@@ -43,7 +43,7 @@
 
         .text
         .global nx_init, nx_bytes, nx_select, nx_run, nx_sel, nx_go, nx_ready
-        .global nx_fewer
+        .global nx_fewer, nx_first, nx_rest
         .global nx_plan, nx_ahead, nx_hf, nx_half, nx_half_item
 
         .equ NX_T,      352                     // tokens of a unit at most
@@ -93,6 +93,7 @@
         .equ NXS_PL,    256                     // the layer of the plan + 1 (0: none)
         .equ NXS_PD,    264                     // the items its threads have taken
         .equ NXS_LC,    272                     // places that the plan may have now
+        .equ NXS_LEFT,  280                     // units that nx_first has put aside
         .equ NXS_SZ,    320
         // nx_cost: us of the threads together for a pair of a token and an
         .equ NXC_PAIR,  0                       // expert,
@@ -171,10 +172,13 @@ nx_bytes:
         str     x0, [x10, #NXS_OO]
         add     x0, x0, x17
         ADR_L   x9, tp_n_side                   // and those converted ahead (by
-        ldr     x9, [x9]                        // the side threads)
+        ldr     x9, [x9]                        // the side threads; none with the
+        ADR_L   x15, xs_st                      // experts on disk)
+        ldr     x15, [x15, #XS_NL]
         cmp     x9, #0
+        ccmp    x15, #0, #4, ne
         mov     x9, #NX_L
-        csel    x9, x9, xzr, ne
+        csel    x9, x9, xzr, eq
         stp     x0, x9, [x10, #NXS_OL]
         ldp     x15, x16, [x10, #NXS_WG]
         add     x15, x15, x16
@@ -523,6 +527,62 @@ nx_select:
         b       91f
 9:      mov     x0, #0
 91:     NX_REST
+        ret
+
+// uint64 nx_first(const uint8 *there x0) -> x0: how many of nx_select's units
+// are of an expert whose byte there is not 0: from now on nx_run has these alone.
+// uint64 nx_rest(const uint32 *order x0, uint64 n x1) -> x0: how many others:
+// nx_run has these, by the places of their experts in order. (xstore.s: xs_npu)
+nx_first:
+        ADR_L   x9, nx_st
+        ldr     x10, [x9, #NXS_H]
+        ADR_L   x11, nx_u
+        mov     x12, x11
+        ADR_L   x13, nx_v
+        mov     x14, x13
+        .if     NXU_SZ != 16
+        .error  "nx_first: a unit of 16 bytes"
+        .endif
+1:      ldp     x1, x2, [x11], #NXU_SZ
+        lsr     x3, x1, #48                     // its expert
+        ldrb    w3, [x0, x3]
+        cbz     w3, 2f
+        stp     x1, x2, [x12], #NXU_SZ
+        b       3f
+2:      stp     x1, x2, [x14], #NXU_SZ
+3:      subs    x10, x10, #1
+        b.ne    1b
+        sub     x14, x14, x13
+        lsr     x14, x14, #4
+        str     x14, [x9, #NXS_LEFT]
+        b       nx_units
+nx_rest:
+        ADR_L   x9, nx_st
+        ADR_L   x12, nx_u
+        ldr     x10, [x9, #NXS_LEFT]
+        cbz     x10, nx_units
+        add     x1, x0, x1, lsl #2
+1:      cmp     x0, x1
+        b.hs    nx_units
+        ldr     w2, [x0], #4                    // an expert, its units
+        ADR_L   x13, nx_v
+        mov     x14, x10
+2:      ldp     x3, x4, [x13], #NXU_SZ
+        cmp     x2, x3, lsr #48
+        b.ne    3f
+        stp     x3, x4, [x12], #NXU_SZ
+3:      subs    x14, x14, #1
+        b.ne    2b
+        b       1b
+nx_units:                                       // the units up to x12
+        ADR_L   x11, nx_u
+        sub     x0, x12, x11
+        lsr     x0, x0, #4
+        str     x0, [x9, #NXS_H]
+        add     x10, x0, #2
+        mov     x11, #3
+        udiv    x10, x10, x11
+        str     x10, [x9, #NXS_R]
         ret
 
 // nx_noslot: no expert has a place (x20, x22 of nx_open). Leaf.
@@ -1143,7 +1203,6 @@ nx_work:
         ubfx    x3, x21, #4, #4                 // core
         ubfx    x4, x21, #8, #8                 // part
         lsr     x5, x21, #16                    // round
-        mov     x6, x19                         // (0: an A55)
         ADR_L   x10, nx_items
         ldr     x10, [x10, x9, lsl #3]
         blr     x10
@@ -1174,7 +1233,7 @@ nx_cost:                                        // NXC_*, in us
         .word   600, 3, 8, 260                  // ahead
         .text
 
-// void nx_{x,g,d,s,o}_item(core x3, part x4, round x5, cores x6): the items. x:
+// void nx_{x,g,d,s,o}_item(core x3, part x4, round x5): the items. x:
 // part of NX_CX of a unit's input, the rows of buf_mbxb of its tokens (fp16:
 // nx_half), four of them in a 64-byte line of each plane of 8 values
 nx_x_item:
@@ -1333,17 +1392,11 @@ nx_zip4:
         lsl     x2, x2, #2
         b       2b
 
-// nx_get4: rows x3-x6 = the f32 of such lines, x2 of them at x0; nx_get4w: rows
-// in memory, for an A55. Leaf, clobber x10.
-        .macro  NX_GET4 w
+// nx_get4: rows x3-x6 = the f32 of such lines, x2 of them at x0, for rows in
+// the core's cache. Leaf, clobbers x10
+nx_get4:
         lsl     x10, x1, #3                     // eight lines on
 1:      prfm    pldl1keep, [x0, x10]
-        .if     \w
-        prfm    pstl1keep, [x3, #256]
-        prfm    pstl1keep, [x4, #256]
-        prfm    pstl1keep, [x5, #256]
-        prfm    pstl1keep, [x6, #256]
-        .endif
         ldp     q16, q17, [x0]
         ldp     q18, q19, [x0, #32]
         fcvtl   v0.4s, v16.4h
@@ -1362,11 +1415,36 @@ nx_zip4:
         subs    x2, x2, #1
         b.ne    1b
         ret
+
+// nx_get4w: the same for rows in memory, x2 even: two planes at a time, so that
+// each line of a row is written whole. In halves, with those of the other rows
+// between them, a core reads it from memory first: four A76 made 7.1 GB/s of f32
+// instead of 9.3, four A55 4.6 instead of 8.0. Leaf, clobbers x10, x11
+        .macro  NX_ROW16 row, a, b
+        fcvtl   v0.4s, v\a\().4h
+        fcvtl2  v1.4s, v\a\().8h
+        fcvtl   v2.4s, v\b\().4h
+        fcvtl2  v3.4s, v\b\().8h
+        stp     q0, q1, [\row], #32
+        stp     q2, q3, [\row], #32
         .endm
-nx_get4:
-        NX_GET4 0
 nx_get4w:
-        NX_GET4 1
+        lsl     x10, x1, #3
+1:      add     x11, x0, x1
+        prfm    pldl1keep, [x0, x10]
+        prfm    pldl1keep, [x11, x10]
+        ldp     q16, q17, [x0]
+        ldp     q18, q19, [x0, #32]
+        ldp     q20, q21, [x11]
+        ldp     q22, q23, [x11, #32]
+        NX_ROW16 x3, 16, 20
+        NX_ROW16 x4, 17, 21
+        NX_ROW16 x5, 18, 22
+        NX_ROW16 x6, 19, 23
+        add     x0, x11, x1
+        subs    x2, x2, #2
+        b.ne    1b
+        ret
 
 // nx_drop: x3 bytes at x0 and every x1 bytes, x2 times, out of the caches: the
 // NPU has written them. Leaf, clobbers x4, x5
@@ -1396,6 +1474,26 @@ nx_g_item:
         mul     x1, x2, x16
 // nx_gconv, nx_dconv: part x4 of the gate/up rows (K' = x13), of the down rows
 // of expert x15 to x1 in the buffer
+//
+// NX_ROWS at, get: x0 = these rows: the threads' copies (mo_st + at: where they
+// are, the bytes of an expert's), or, with the experts on disk, those of its
+// slot, once they are read (xstore.s). x9 = nx_st; clobbers x11, x16-x18
+        .macro  NX_ROWS at, get
+        ADR_L   x16, xs_st
+        ldr     x16, [x16, #XS_ACT]
+        cbz     x16, 887f
+        str     x30, [sp, #-16]!
+        mov     x9, x15
+        bl      \get
+        mov     x0, x9
+        ldr     x30, [sp], #16
+        ADR_L   x9, nx_st
+        b       888f
+887:    ADR_L   x17, mo_st
+        ldp     x16, x17, [x17, #\at]
+        madd    x0, x15, x17, x16
+888:
+        .endm
 nx_gconv:
         ADR_L   x9, nx_st
         ADR_L   x10, g_ctx
@@ -1410,9 +1508,7 @@ nx_gconv:
         .if     NX_CG != 16
         .error  "nx_gconv: sixteen parts"
         .endif
-        ADR_L   x17, mo_st
-        ldp     x16, x17, [x17, #16]            // (moe.s: MO_GUW, MO_GUB)
-        madd    x0, x15, x17, x16
+        NX_ROWS 16, xs_gu                       // (moe.s: MO_GUW, MO_GUB)
         ADR_L   x16, npu_nxb
         ldr     x16, [x16]
         add     x1, x1, x16
@@ -1441,9 +1537,7 @@ nx_dconv:
         .if     NX_CD != 8
         .error  "nx_dconv: eight parts"
         .endif
-        ADR_L   x17, mo_st
-        ldp     x16, x17, [x17, #32]            // (MO_DNW, MO_DNB)
-        madd    x0, x15, x17, x16
+        NX_ROWS 32, xs_dn                       // (MO_DNW, MO_DNB)
         ADR_L   x16, npu_nxb
         ldr     x16, [x16]
         add     x1, x1, x16
@@ -1537,12 +1631,6 @@ nx_o_item:
         stp     x25, x26, [sp, #64]
         stp     x27, x28, [sp, #80]
         mov     x29, sp
-        sub     sp, sp, #16
-        ADR_L   x19, nx_get4                    // the cores' own
-        ADR_L   x9, nx_get4w
-        cmp     x6, #0
-        csel    x19, x9, x19, eq
-        str     x19, [sp]
         ADR_L   x19, g_ctx
         ADR_L   x9, nx_st
         NX_UNIT x5, x3
@@ -1581,8 +1669,7 @@ nx_o_item:
         add     x0, x25, x23, lsl #4
         lsl     x1, x22, #4
         lsr     x2, x28, #3
-        ldr     x9, [x29, #-16]
-        blr     x9
+        bl      nx_get4w
         add     x23, x23, #4
         cmp     x23, x24
         b.lo    1b

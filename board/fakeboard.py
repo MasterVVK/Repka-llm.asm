@@ -1,11 +1,21 @@
 """For the tests of the window scripts: a board with made-up sensors, /proc/meminfo, dmesg, findmnt and mountpoint, on
 which a script runs here, its steps in real scopes of the user's systemd."""
-import concurrent.futures, os, re, shutil, signal, subprocess, sys, time
+import concurrent.futures, os, re, shutil, signal, struct, subprocess, sys, time
 
 OLD = "[    1.000000] boot\n[  100.500000] mmc0: an old line\n"
 MMC = "[  200.000000] mmc0: running CQE recovery\n"
 POWER = "sys/devices/platform/fe2e0000.mmc/power/"          # of the eMMC's controller
 ZONES = ["soc", "bigcore0", "bigcore1", "littlecore", "center", "gpu", "npu"]
+EVENTS = ["EBUF Overflow", "SYNC Header Error", "Receiver Error", "Rx Recovery Request", "BAD TLP", "Tx Nak DLLP", "Retry TLP"]     # some of the PCIe port's counters
+
+
+def config(gen, payload, lanes=0, ce=0):
+    """a configuration space: the PCIe capability at 0x70, AER at 0x100, the lanes' errors at 0x148"""
+    c = bytearray(4096); c[0:4] = b"\x87\x1d\x88\x35"; c[0x34] = 0x40; c[0x40:0x42] = b"\x01\x70"; c[0x70:0x72] = b"\x10\x00"
+    p = {128: 0, 256: 1}[payload]
+    struct.pack_into("<IH", c, 0x74, 1, p << 5 | 2 << 12); struct.pack_into("<H", c, 0x82, gen | 1 << 4)
+    struct.pack_into("<I", c, 0x100, 1 | 2 << 16 | 0x148 << 20); struct.pack_into("<I", c, 0x110, ce); struct.pack_into("<II", c, 0x148, 0x19 | 1 << 16, 0); struct.pack_into("<I", c, 0x150, lanes)
+    return bytes(c)
 
 
 class Board:                                    # its sensors, memory and kernel lines
@@ -48,6 +58,20 @@ class Board:                                    # its sensors, memory and kernel
         try: return open(os.path.join(self.d, POWER, "control")).read().strip()
         except OSError: return None
 
+    def link(self, gen=3, payload=256, lanes=0, ce=0, disk=True, counts=(0,) * len(EVENTS)):       # the Optane's PCIe port and the Optane (optane.py)
+        up = "sys/devices/pci0000:00/0000:00:00.0"; down = up + "/0000:01:00.0"
+        for p, cls in ((up, "0x060400"), (down, "0x010802")):
+            self.put(p + "/class", cls + "\n")
+            with open(f"{self.d}/{p}/config", "wb") as f: f.write(config(gen, payload, lanes if p == up else 0, ce if p == up else 0))
+        d = self.d + "/sys/bus/pci/devices"; shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+        for p in (up, down)[:2 if disk else 1]: os.symlink(f"{self.d}/{p}", f"{d}/{os.path.basename(p)}")
+        self.put("sys/class/nvme/nvme0/state", "live\n" if disk else "dead\n"); self.put("sys/class/hwmon/hwmon7/name", "nvme\n"); self.put("sys/class/hwmon/hwmon7/temp1_input", "46850\n"); self.events(counts)
+
+    def silent(self):                           # the disk answers nothing any more: a read of its temperature does not end
+        f = self.d + "/sys/class/hwmon/hwmon7/temp1_input"; os.mkfifo(f + "_"); os.rename(f + "_", f)
+
+    def events(self, counts): self.put("sys/kernel/debug/fe150000.pcie/err_event", "Common event signal status: 0xL0\n" + "".join(f"{n}: {min(v, 255):#x}\n" for n, v in zip(EVENTS, counts)))
+
     def disk(self, source, avail, number):          # what findmnt and mountpoint say of the window's disk
         self.put("fm_source", source + "\n"); self.put("fm_avail", f"{avail}\n"); self.put("mp_dev", number + "\n")
         self.exe("mountpoint", f"exec cat {self.d}/mp_dev")
@@ -57,7 +81,7 @@ class Board:                                    # its sensors, memory and kernel
 
 class Window:
     """a script and its package in pkg/, on the board a"""
-    script, files = None, []                        # the script, the files that have to be gone or stay
+    script, files, env = None, [], {}               # the script, the files that have to be gone or stay, what else it has in its environment
 
     def __init__(self, work, name):
         self.name, self.d = name, os.path.join(work, name)
@@ -72,7 +96,7 @@ class Window:
 
     def start(self):
         self.a.put("conf.sh", "".join(f"{k}={v}\n" for k, v in self.conf.items()))
-        env = dict(os.environ, PATH=self.a.d + "/bin:" + os.environ["PATH"], XSW_TEST=self.a.d + "/conf.sh")
+        env = dict(os.environ, PATH=self.a.d + "/bin:" + os.environ["PATH"], XSW_TEST=self.a.d + "/conf.sh", **self.env)
         self.p = subprocess.Popen(["bash", self.pkg + "/" + self.script], cwd="/", env=env, stdout=open(self.d + "/out.txt", "w"), stderr=subprocess.STDOUT,
                                   preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
 

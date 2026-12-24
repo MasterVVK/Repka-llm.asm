@@ -16,6 +16,7 @@
 # the Repka's driver writes whenever a job is in another domain than the last one), and no signal ever ends the engine, which
 # may be in the middle of an NPU job: ask.py or chat.py goes, the engine finds its input closed and ends after the prompt it
 # is at. When it still runs after GENTLE seconds it is left as it is, for somebody to look at: exit code 9.
+# LAST: a function that the window's end calls after the step is over, however it ends (daywin.sh: Qwen4 runs as a service).
 # stay_awake and swap_on are all that changes a setting of the board here, and the window's end puts it back.
 # Exit codes: 1 a step failed, 2 not started, 3 the kernel's log or its count of the disk's errors, 5 memory,
 # 6 temperature, 7 time, 8 the disk's clock or the second board, 9 the engine still runs, 129 / 130 / 143 stopped by HUP /
@@ -23,8 +24,8 @@
 ulimit -c 0                             # a program that a signal ends leaves no core on the board's disk
 SYS=${SYS:-/sys} PROC=${PROC:-/proc}
 T_START=${T_START:-66} T_STOP=${T_STOP:-85} COOL_MAX=${COOL_MAX:-90} FLOOR=${FLOOR:-1536}
-NPU=${NPU:-} GENTLE=${GENTLE:-60}
-PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH=
+NPU=${NPU:-} GENTLE=${GENTLE:-60} LAST=${LAST:-}
+PID= CG= WHY= CODE=0 KT= KC=0 KNEW= MINE=() KEEPER= WATCH= DISKT= LINK= LINKRC=
 
 say() { local l; l="$(date -u +%T) $*"; echo "$l" >> "$LOG"; echo "$l" 2>/dev/null; }
 quit() { say "$2"; exit "$1"; }
@@ -65,7 +66,7 @@ klog() { # KNEW = the kernel's lines since the last look, by their time stamps
 kbad() { # those of KNEW that end the window
   grep -E '\b(WARNING|BUG|Oops)\b|[Cc]all [Tt]race|I/O error|EXT4-fs (error|warning)|Internal error|Unable to handle|SError|lockup|blocked for more than|detected stall|[Oo]ut of memory|oom-kill|page allocation failure|Bus Error|AER:' <<< "$KNEW"
   [ -n "$NPU" ] && grep -iE 'rknpu|iommu|iova' <<< "$KNEW" | grep -vE 'RKNPU: switch iommu domain from [0-9]+ to [0-9]+$'
-  grep -iE 'mmc|nvme' <<< "$KNEW" | grep -vE 'EXT4-fs \([^)]*\): (mounted|unmounting|re-mounted)|I/O error|EXT4-fs (error|warning)|Bus Error|AER:'
+  grep -iE 'mmc|nvme|pcie|pci 0000:|pcieport' <<< "$KNEW" | grep -vE 'RAS DES Event: Clear ALL!$|EXT4-fs \([^)]*\): (mounted|unmounting|re-mounted)|I/O error|EXT4-fs (error|warning)|Bus Error|AER:'
 }
 RECOVERY='mmc[0-9]+: running CQE recovery$' RECOVERED= SPARED=0
 spare() { # the disk's recoveries that this window may live with are taken out of KNEW, and told
@@ -117,6 +118,7 @@ look() { # one look of the guards; WHY and CODE when the step has to end; $1: al
   local b; b=$(kbad)
   [ -n "$b" ] && { WHY="the kernel's log: $(head -n 1 <<< "$b")"; CODE=3; return; }
   mmc_look; [ -n "$WHY" ] && return
+  disk_look; [ -n "$WHY" ] && return
   worn_look; [ -n "$WHY" ] && return
   [ -n "$ALSO" ] && $ALSO
 }
@@ -353,7 +355,7 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
       sed 's/^/  | /' "$OUT/$name.txt" >> "$LOG"
       quit $CODE "$name ended before its end"
     fi
-    [ $((n % 4)) = 0 ] && echo "$EPOCHSECONDS $name $SOC $HOT $HOTZ $(rd "$SYS/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq") $AVAIL" >> "$OUT/samples.txt"
+    [ $((n % 4)) = 0 ] && echo "$EPOCHSECONDS $name $SOC $HOT $HOTZ $(rd "$SYS/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq") $(disk_now) $AVAIL" >> "$OUT/samples.txt"
     [ $((n % 60)) = 59 ] && say "$name: $((SECONDS - end + limit)) s; $(tail -n 1 "$OUT/$name.txt" | cut -c1-150)"
     n=$((n + 1))
     sleep 0.5
@@ -370,6 +372,47 @@ step() { # NAME LIMIT_S LIMIT_MIB CPUS PROGRAM ARGS...: STEPRC = its exit code; 
   look all
   [ -n "$WHY" ] && quit $CODE "STOP after $name: $WHY"
   [ $STEPRC -ne 0 ] && quit 1 "STOP: $name ended with rc $STEPRC"
+  return 0
+}
+
+# --- the second disk: its temperature and its PCIe link -------------------------------
+disk_temp() { # beside the window: the NVMe disk's temperature every 5 s into $OUT/disk.now. A disk that does not answer holds only this up
+  local h t
+  trap '' INT TERM HUP
+  for h in "$SYS"/class/hwmon/hwmon*; do
+    [ "$(rd "$h/name")" = nvme ] || continue
+    while kill -0 $$ 2>/dev/null; do
+      t=; read -r t < "$h/temp1_input" || return
+      echo "$EPOCHSECONDS $((t / 1000))" > "$OUT/disk.now"
+      sleep 5
+    done
+    return
+  done 2>/dev/null
+}
+disk_now() { # its last reading, C; "-" when that is older than 12 s
+  local a= t=
+  { read -r a t < "$OUT/disk.now"; } 2>/dev/null
+  if [ -n "$a" ] && [ $((EPOCHSECONDS - a)) -le 12 ]; then echo "$t"; else echo -; fi
+}
+smart_says() { # NAME: the disk's SMART log into the log, for LINK_OK; a disk that does not answer holds nobody up for more than 5 s
+  [ -r optane.py ] && [ -n "$LINK_OK" ] && [ "$LINKRC" = 0 ] || return 0
+  local p i l
+  SYS=$SYS python3 -I optane.py all > "$OUT/smart-${1##* }.txt" 2>&1 & p=$!
+  for ((i = 0; i < 50; i++)); do kill -0 $p 2>/dev/null || break; sleep 0.1; done
+  while read -r l; do say "$1: $l"; done < <(grep '^SMART' "$OUT/smart-${1##* }.txt")
+}
+disk_look() { # with every look at the kernel's log, for LINK_OK: the disk has answered lately. The kernel gives a lost disk up after 30 s only. This
+  # asks nothing of the PCIe port: its registers are not read while a run is on, as a board may hang when they are read at the moment the link goes
+  [ -n "$LINK_OK" ] && [ -e "$OUT/disk.now" ] || return 0
+  local a= t=
+  { read -r a t < "$OUT/disk.now"; } 2>/dev/null
+  [ -n "$a" ] && [ $((EPOCHSECONDS - a)) -gt "${SILENT:-15}" ] && { WHY="the Optane has not answered for $((EPOCHSECONDS - a)) s"; CODE=3; }
+}
+link_says() { # NAME [clear]: the link's state and the port's error counters into the log, if the disk answers (optane.py asks it first); clear: they start from 0
+  [ -r optane.py ] || return 0
+  LINK=$(SYS=$SYS python3 -I optane.py line 2>&1); LINKRC=$?
+  say "$1: $LINK; the disk $(disk_now) C"
+  [ "$2" = clear ] && [ $LINKRC = 0 ] && say "the port's counters set to 0: $(SYS=$SYS python3 -I optane.py clear 2>&1 | sed "s/.*counters: //")"
   return 0
 }
 
@@ -390,6 +433,8 @@ the_end() {
   local rc=$?
   trap '' INT TERM HUP
   stop_step || rc=9
+  link_says "at the end"; smart_says "at the end"
+  [ -z "$LAST" ] || $LAST || rc=9
   drop || rc=1
   as_it_was || rc=1
   swap_off || rc=1
@@ -400,6 +445,7 @@ the_end() {
     kill -KILL "$WATCH" 2>/dev/null; wait "$WATCH" 2>/dev/null
   fi
   [ -n "$KEEPER" ] && kill -KILL "$KEEPER" 2>/dev/null
+  [ -n "$DISKT" ] && kill -KILL "$DISKT" 2>/dev/null
   say "window over in $SECONDS s, exit code $rc; results in $OUT"
   exit "$rc"
 }
@@ -418,7 +464,9 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
   asker_first "$g" || g= p=
   if [ -n "$g" ] && [ -r "$g/cgroup.procs" ]; then for i in $(cat "$g/cgroup.procs"); do kill -KILL "$i" 2>/dev/null; done; fi
   [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
+  [ -n "$LAST" ] && $LAST
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+  [ -n "$DISKT" ] && kill -KILL "$DISKT" 2>/dev/null
   [ -e "$OUT/made" ] && while read -r f; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     rm -f -- "$f"

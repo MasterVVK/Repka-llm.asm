@@ -11,6 +11,8 @@
 #                     in place of the four A76 (with --npu all eight: the A55 get the weights ready for it); engine_NAME:
 #                     another build of the engine for this run, a file beside this script
 #   ASK               the prompts and what has to come out (ask.py); ask_NAME: another file for this run
+#   nologits_NAME     1: this run's answers are compared by their tokens alone, as in everyday work: for the logits the
+#                     engine reads its whole output layer from the disk with every question
 #   XSMEM KEEP        MiB for experts; how many of them stay in memory
 #   LOAD_RATE         MB/s at most from the eMMC at the start; LOAD_BYTES: how many bytes that are
 #   MEM ANSWERS CTX   MiB a run may take (mem_NAME: this run); seconds for its answers; the context's tokens
@@ -28,6 +30,9 @@
 #   TALK_FOR          lasts so many seconds. The log has the number of tokens of what was said, not the words
 #   NPU GENTLE        1: a run uses the NPU (run_NAME=(--npu ...)); the seconds the engine has to end by itself (guard.sh)
 #   free_NAME         MiB of MemAvailable that the run before this one has to have left at its worst moment, else exit 10
+#   LINK_OK           1: not started unless the Optane's PCIe link is as after a boot (8 GT/s, MaxPayload 256); the port's error
+#                     counters start from 0, and the log has them after every run (optane.py, beside this script), and the
+#                     disk's SMART log at the start and at the end; stopped when the disk has not answered for 15 s
 #   MNT1 DEV1         where the second disk is mounted; nothing for MNT1: there is none, and instead of it
 #   SRC NET NETARGS   another board, a directory here, and the files of that board which are seen there (netdisk.py)
 # Every run is a process of the engine (ask.py starts and asks it) in a scope of its own, MemoryMax=MEM and
@@ -52,7 +57,7 @@ MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 MNT1=/ DEV1=/dev/mmcblk0p1
 MEM=12288 ANSWERS=200 CTX=2048 WINDOW=900 AWAKE= MMC= CLOCK=
 SRC= SRC_FLOOR=512 NET= NETARGS=() NETFILES= EMMC_MAX= COPY= FIRST_WRONG=0 AWAKE_FROM= FRESH=
 WORN= WORN_MMC= WORN_MAX=0 SPARE=0 SPARE_FAST=0 SWAP= SWAP_MIB=0 TALK= TALK_HOST=127.0.0.1 TALK_FOR=1800 NPU= GENTLE=60
-ROOM= WAIT=20
+ROOM= WAIT=20 LINK_OK=
 RUNS=()
 . ./window.conf || exit 2
 if [ -n "$XSW_TEST" ]; then . "$XSW_TEST"; fi   # tests: other paths and limits
@@ -68,7 +73,7 @@ say "window start, $HERE, kernel $(uname -r)${XSW_TEST:+; A TEST: $XSW_TEST}"
 can_start python3
 if [ -n "$TALK" ]; then ASKING="chat.py chat.html serve.py"; else ASKING="ask.py $ASK"; fi
 for r in "${RUNS[@]}"; do more=ask_$r; ASKING+=" ${!more}"; more=engine_$r; ASKING+=" ${!more#./}"; done
-as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES
+as_listed xsfwin.sh guard.sh $ASKING window.conf "${ENGINE#./}" $NETFILES ${LINK_OK:+optane.py}
 on_disk "$MNT0" "$DEV0"
 [ -n "$MNT1" ] && on_disk "$MNT1" "$DEV1"
 mmc_at_start
@@ -88,7 +93,11 @@ while [ $# -ge 2 ]; do
   shift 2
 done
 say "the files have the sizes of window.conf"
-echo "time step soc hottest sensor a76_khz avail_mib" > "$OUT/samples.txt"
+link_says "at the start" ${LINK_OK:+clear}
+[ -z "$LINK_OK" ] || [ "$LINKRC" = 0 ] || quit 2 "the Optane's link is not as after a boot (8 GT/s, MaxPayload 256): not started"
+echo "time step soc hottest sensor a76_khz optane avail_mib" > "$OUT/samples.txt"
+disk_temp & DISKT=$!
+smart_says "at the start"
 taskset -cp 3 $$ > /dev/null 2>&1       # this script's own work on the last A55
 DROPPED="is not needed any more"
 [ -n "$COPY" ] && own $COPY
@@ -151,7 +160,8 @@ for r in "${RUNS[@]}"; do
     run=(timeout ${NPU:+--foreground} -k 10 $((LIMIT - 15)) python3 -I chat.py --engine "$bin" --model "$DENSE" --name Qwen4-35B-A3B ${PLE:+--ple "$PLE"} --ctx $CTX --cpus "$mask"
       --host "$TALK_HOST" --port "$TALK" -- "${opts[@]}")
   else
-    run=(env ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$bin" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
+    plain=nologits_$r                   # (not more: that is another name of run_$r)
+    run=(env NOLOGITS="${!plain}" ROOM="$ROOM" WAIT="$WAIT" MEMINFO="$PROC/meminfo" python3 -I ask.py "$ask" "$OUT/logits.bin" "$mask" "$bin" -m "$DENSE" ${PLE:+--ple "$PLE"} -c $CTX "${opts[@]}")
   fi
   began=$SECONDS mem=mem_$r
   if [ -n "$ROOM" ]; then
@@ -162,6 +172,7 @@ for r in "${RUNS[@]}"; do
   if [ -n "$ROOM" ] && [ "$(tail -n 1 "$OUT/$r.txt")" = "rc 3" ]; then say "$r: TOO LITTLE MEMORY for it: it was asked nothing"; FULL+=" $r"; continue; fi
   [[ $(tail -n 1 "$OUT/$r.txt") =~ ^rc\ $DONE$ ]] && { [ -z "$TALK" ] || [ $((SECONDS - began)) -ge "$TALK_FOR" ]; } || WRONG+=" $r"
   worn_says "$r"
+  link_says "$r"; [ -z "$LINK_OK" ] || [ "$LINKRC" = 0 ] || quit 3 "$r: the Optane or its link is not as at the start: no other run"
   say "$r: the eMMC was read at $PEAK MB/s at most; $(tail -n 1 "$OUT/memory.txt" 2>/dev/null | cut -d' ' -f4-)"
   net_told "$r"
   PEAK=0
