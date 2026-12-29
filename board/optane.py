@@ -9,6 +9,9 @@
   clear   sets the port's event counters to 0 (the word "clear" into the driver's own debugfs file), then the line
 
 The counters of the port (Rockchip's driver, debugfs err_event) have 8 bits, some 4: 255 and 15 mean "so many or more".
+OPTANE_DEVS in the environment ("/dev/nvme0 /dev/nvme1 ..."): a board with several such disks, each on a port of its own. Every
+one of them is asked before any port is read, each has its part of the line, and the counters are those of their ports alone,
+told port by port (fe150000 Receiver Error ...). Then the links have to be x1 at 8 GT/s with one MaxPayload at both ends.
 Exit code: 0 the link is as after a boot (8 GT/s, or the generation in OPTANE_GEN; MaxPayload 256) and the disk is there,
 1 it is not."""
 import errno, fcntl, glob, os, signal, struct, sys, time
@@ -18,6 +21,34 @@ DEV, GEN = os.environ.get("OPTANE_DEV", "/dev/nvme0"), int(os.environ.get("OPTAN
 UE = {4: "DLP", 5: "SDES", 12: "PoisonedTLP", 13: "FCP", 14: "CmpltTO", 15: "CmpltAbrt", 16: "UnxCmplt", 17: "RxOF", 18: "MalfTLP", 19: "ECRC", 20: "UnsupReq"}
 CE = {0: "RxErr", 6: "BadTLP", 7: "BadDLLP", 8: "Rollover", 12: "Timeout", 13: "AdvNonFatal", 14: "CorrInt", 15: "HeaderOF"}
 FULL = {"SKP OS Parity Error": 15, "SYNC Header Error": 15, "CTL SKP OS Parity Error": 15}
+DEVS = os.environ.get("OPTANE_DEVS", "").split()
+
+
+def full(k):
+    """the number at which the counter of this name stands still"""
+    return FULL.get(k.split(" ", 1)[1] if DEVS and " " in k else k, 255)
+
+
+def pci(dev):
+    """the PCI device of the NVMe disk /dev/nvmeN, as the kernel has it"""
+    return os.path.realpath(f"{SYS}/class/nvme/{os.path.basename(dev)}/device")
+
+
+def port_of(dev):
+    """the board's PCIe port above it by its name, fe150000.pcie; '' when the path does not tell"""
+    return next((x for x in pci(dev).split("/") if x.endswith(".pcie")), "")
+
+
+def events():
+    """the files of the counters: of the ports of DEVS, else of every port"""
+    if not DEVS: return sorted(glob.glob(SYS + "/kernel/debug/*.pcie/err_event"))
+    return [f"{SYS}/kernel/debug/{p}/err_event" for p in sorted({port_of(d) for d in DEVS}) if p]
+
+
+def clear():
+    """the counters to 0, by the driver's own word for it"""
+    for f in events():
+        with open(f, "w") as o: o.write("clear")
 
 
 def rd(path, no="?"):
@@ -51,24 +82,24 @@ def port(path):
 def counters():
     """the port's event counters, name -> number; {} without the driver's file"""
     r = {}
-    for f in sorted(glob.glob(SYS + "/kernel/debug/*.pcie/err_event")):
+    for f in events():
         for l in rd(f, "").splitlines():
             name, _, v = l.rpartition(":")
             if v.strip().startswith("0x"):
-                try: r[name.strip()] = int(v, 16)
+                try: r[(f.split("/")[-2].split(".")[0] + " " if DEVS else "") + name.strip()] = int(v, 16)
                 except ValueError: pass
     return r
 
 
 def told(c):
     """the counters that are not 0"""
-    return ", ".join(f"{k} {v}{'+' if v >= FULL.get(k, 255) else ''}" for k, v in c.items() if v) or "none"
+    return ", ".join(f"{k} {v}{'+' if v >= full(k) else ''}" for k, v in c.items() if v) or "none"
 
 
 def grown(a, b):
     """what counters b have more than a"""
     d = {k: v - a.get(k, 0) for k, v in b.items() if v != a.get(k, 0)}
-    return ", ".join(f"{k} +{v}{' (full)' if b[k] >= FULL.get(k, 255) else ''}" for k, v in d.items()) or "none"
+    return ", ".join(f"{k} +{v}{' (full)' if b[k] >= full(k) else ''}" for k, v in d.items()) or "none"
 
 
 def devices():
@@ -87,10 +118,15 @@ def names(v, table):
 
 
 def answers(limit=2.0):
-    """the disk answers a command in time; asked by a child, which may hang"""
+    """every disk answers a command in time"""
+    return all(answers1(d, limit) for d in DEVS or [DEV])
+
+
+def answers1(dev, limit):
+    """this disk answers a command in time; asked by a child, which may hang"""
     child = os.fork()
     if not child:
-        try: admin(os.open(DEV, os.O_RDONLY), 0x02, 512, 0xffffffff, 127 << 16 | 2); r = 0
+        try: admin(os.open(dev, os.O_RDONLY), 0x02, 512, 0xffffffff, 127 << 16 | 2); r = 0
         except OSError as e: r = 0 if e.errno == errno.ENOTTY else 1             # (ENOTTY: not an NVMe disk: the tests)
         except BaseException: r = 1
         os._exit(r)
@@ -103,8 +139,25 @@ def answers(limit=2.0):
     return False
 
 
+def lines():
+    """line() of a board with several disks"""
+    if not answers(): return "A DISK DOES NOT ANSWER (" + ", ".join(f"{os.path.basename(d)}: {rd(SYS + '/class/nvme/' + os.path.basename(d) + '/state', 'none')}" for d in DEVS) + "): the ports' registers are left alone", False
+    s, right = [], True
+    for dev in DEVS:
+        name, disk = os.path.basename(dev), pci(dev)
+        u, d, state = port(os.path.dirname(disk)), port(disk), rd(f"{SYS}/class/nvme/{name}/state", "none")
+        if not (u and d): s.append(f"{name} on {port_of(dev) or 'no port'}: NOT on the bus, driver's state {state}"); right = False; continue
+        e = " ".join(x for x in (names(u.get("ce", 0), CE), names(u.get("ue", 0), UE)) if x)
+        s.append(f"{name} on {port_of(dev) or 'no port'}: driver's state {state}, link {({1: '2.5', 2: '5', 3: '8', 4: '16'}).get(u.get('gen'), '?')} GT/s x{u.get('width', '?')}, MaxPayload {u.get('payload', '?')}/{d.get('payload', '?')}"
+                 + (", ASPM ON" if u.get("aspm") or d.get("aspm") else "") + f", the port remembers: {e or 'no error'}")
+        right &= bool(port_of(dev)) and state == "live" and u.get("gen") == GEN and u.get("width") == 1 and u.get("payload") == d.get("payload")
+    s.append(f"the ports' counters: {told(counters())}")
+    return "; ".join(s), right
+
+
 def line():
     """-> (the line, True when all is as after a boot)"""
+    if DEVS: return lines()
     if not answers(): return f"the disk DOES NOT ANSWER, driver's state {rd(SYS + '/class/nvme/nvme0/state', 'none')}: the port's registers are left alone", False
     disk, up = devices()
     u, d = port(up) if up else None, port(disk) if disk else None
@@ -140,10 +193,12 @@ def smart(b):
                 hours=n(128), unsafe=n(144), media=n(160), errors=n(176), warn_min=warn, crit_min=crit)
 
 
-def everything():
-    try: fd = os.open(DEV, os.O_RDONLY)
+def everything(dev=DEV):
+    try: fd = os.open(dev, os.O_RDONLY)
     except OSError as e:
-        print(f"SMART: {DEV}: {e.strerror}"); return
+        print(f"SMART: {dev}: {e.strerror}"); return
+    nvme = os.path.basename(dev)
+    if DEVS: print(f"-- {nvme}")
     s = smart(admin(fd, 0x02, 512, 0xffffffff, 127 << 16 | 2)[0])
     print(f"SMART: critical warning {s['warning']:#x}, {s['c']} C{' (sensors ' + ' '.join(map(str, s['sensors'])) + ')' if s['sensors'] else ''}, spare {s['spare']} % (least {s['least']} %), "
           f"used {s['used']} %, read {s['read_gb']:.0f} GB, written {s['written_gb']:.0f} GB, busy {s['busy_min']} min")
@@ -163,19 +218,18 @@ def everything():
         t, on = admin(fd, 0x0a, 256, 0, 0x0c)
         e = [(k, v >> 3 & 31, v >> 8 & 0xffffff) for k, v in enumerate(struct.unpack("<32Q", t)) if v >> 8 & 0xffffff]
         s += ("APST on: " + "; ".join(f"from {k} to {to} after {ms} ms without work" for k, to, ms in e)) if on & 1 else "APST off: the disk does not change it by itself"
-    print(s + f"; the kernel's limit {rd(SYS + '/module/nvme_core/parameters/default_ps_max_latency_us')} us, of this disk {rd(SYS + '/class/nvme/nvme0/power/pm_qos_latency_tolerance_us')}")
+    print(s + f"; the kernel's limit {rd(SYS + '/module/nvme_core/parameters/default_ps_max_latency_us')} us, of this disk {rd(SYS + '/class/nvme/' + nvme + '/power/pm_qos_latency_tolerance_us')}")
     os.close(fd)
 
 
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) == 2 else "line" if len(sys.argv) == 1 else ""
     if what not in ("line", "all", "clear"): sys.exit(__doc__)
-    if what == "clear" and answers():
-        for f in glob.glob(SYS + "/kernel/debug/*.pcie/err_event"):
-            with open(f, "w") as o: o.write("clear")
+    if what == "clear" and answers(): clear()
     text, right = line()
     print(text, flush=True)
     if what == "all":
-        try: everything()
-        except OSError as e: print("SMART:", e)
+        for dev in DEVS or [DEV]:
+            try: everything(dev)
+            except OSError as e: print("SMART:", e)
     sys.exit(0 if right else 1)
