@@ -25,7 +25,13 @@ what the PCIe port has counted. Nothing is written.
   b.CPUS.PERIOD.WAIT:S     the disk without a pause; the CPUS (such as 67) compute as in core and wait, in turn, all at the same moment (./wave b).
                 PERIOD, how long each of the two lasts: 0 5 us, 1 11 us, 2 21, 3 43, 4 85, 5 171, 6 341, 7 683, 8 1365, 9 2731 us, m 3 to 6
                 in turn. WAIT: s sleep in WFE; y awake, doing nothing; o awake, and every second one of the CPUS works while the others
-                wait; g awake, CPUs 4 and 5 work while 6 and 7 wait; h all of them half of the work, evenly; c no wait at all
+                wait; g awake, CPUs 4 and 5 work while 6 and 7 wait; h all of them half of the work, evenly; c no wait at all;
+                bN awake, and every second one of the CPUS begins and ends its work N ticks of 24 MHz after the others; rN only begins
+                it later, fN only ends it later; x no wait: work in the L1 cache and memory read in turn; z the same, and every second
+                one of the CPUS reads memory while the others work; k waits as the engine's threads do in the build HOTWAIT; lN works in
+                the wait too, but N ticks of 24 MHz of nothing after each quarter of a microsecond; r memory read and wait; tN without the
+                counter: N times 8 cycles of work and as many of nothing, 2256 / 16 / N MHz (./wave t); uN the same, and every second one of the
+                CPUS opposite; e awake, and every second one of the CPUS computes without a pause
   q.CPUS.PERIOD.WAIT:S     the same with the disk left alone
                 When a counter of the port is full after it, the same again for an eighth of the time, and once more: so that it is counted
 
@@ -131,8 +137,10 @@ class Load:
     def waves(self, cpus, period, wait):
         """./wave b (or c) on each of the CPUS; the first of them wakes the others"""
         for k, c in enumerate(cpus):
-            late = {"o": k % 2, "g": c in A76[2:]}.get(wait, 0)
-            a = ["c"] if wait == "c" else ["b", period, wait if wait in "sh" else "y", str(int(late))] + ["wakes"] * (k == 0)
+            late = {"o": k % 2, "z": k % 2, "g": c in A76[2:]}.get(wait, 0)
+            if wait[1:].isdigit() and wait[0] != "l" and k % 2: late = wait                            # (b48: 2 us)
+            if wait[0] in "tu" and wait[1:].isdigit(): a = ["t", wait[1:], str(k % 2 if wait[0] == "u" else 0)]
+            else: a = ["c"] if wait == "c" or wait == "e" and k % 2 else ["b", period, wait if wait[0] in "shxkrl" else "x" if wait == "z" else "y", str(late if isinstance(late, str) else int(late))] + ["wakes"] * (k == 0)
             self.p.append(subprocess.Popen(os.environ.get("WAVE", HERE + "/wave").split() + a, preexec_fn=lambda c=c: os.sched_setaffinity(0, {c})))
         self.on = True
 
@@ -193,6 +201,9 @@ def phase(R, text):
     if wave:
         cpus = [A76[int(c) - 4] for c in wave[1]]
         L.waves(cpus, "m", "c"); time.sleep(0.3); L.end()                         # steady work, so that the cores have their full speed when it begins
+        if wave[3][0] in "tu":                                                    # how fast it is on this board, at this clock
+            b = subprocess.run(os.environ.get("WAVE", HERE + "/wave").split() + ["t", wave[3][1:], "0", "time"], stdout=subprocess.PIPE, timeout=9, preexec_fn=lambda: os.sched_setaffinity(0, {cpus[0]})).stdout
+            say(f"{kind}: {4096 * 24 / max(1, int.from_bytes(b, 'little')):.3f} MHz")
         L.waves(cpus, wave[2], wave[3])
     elif load is not None: L.begin(load, A55 if kind == "eight" else (), 3 if kind.endswith("57") else 4)
     t0 = now = time.monotonic(); held = 0.0; hot = False; pauses = 0; paused = 0.0; most = 0.0; told = False; seen = 0.0

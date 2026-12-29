@@ -146,4 +146,36 @@ cases.update({"steps": lambda c: (speeds(c), c.start("steps"), c.finish(0, [n + 
          "lost": lambda c: (speeds(c), c.conf.update(SILENT=3), c.event("steps", c.a.silent, 0.2), c.finish(3, ["STOP in steps: the Optane has not answered for [4-9] s"]))[3],
          "nvme": lambda c: (speeds(c), c.event("steps", lambda: c.kernel("[  900.000000] nvme nvme0: controller is down; will reset: CSTS=0xffffffff\n")), c.finish(3, ["STOP in steps: the kernel's log: .*controller is down"]))[2], "gen2-short": lambda c: (speeds(c), setattr(c, "env", dict(OPTANE_GEN="2")), c.link(2, 256), c.start("short"), c.finish(0, ["link 5 GT/s x1", "b.4567.m.s: 1." + L, "short: done"]))[4]})
 cases["cause"] = lambda c: (c.start("cause"), c.finish(0, ["core: 3.. s, .*new errors of the link: none", "corepulse: 3.. s, .*new errors of the link: none", "core57: 3.. s", "corepulse57: 3.. s", "cause: done"]))[1]
+# the bursts that were added on 29.12.2026: shift, mix, sweep, slow, danger
+SW = dict(SHIFT='"b.67.m.y:1 b.67.m.b12:1 b.67.m.r192:1 b.67.m.f768:1 b.67.m.e:1"', MIX='"b.67.m.x:1 b.67.m.z:1 b.67.m.k:1 b.67.m.l18:1 b.67.m.r:1"',
+          SWEEP='"b.67.m.y:1 b.67.m.t47:1 b.6.m.t47:1"', WORST='"b.67.m.t18:1"', WORST_SLOW='"b.67.m.t18:1 b.67.m.t14:1"', DANGER='"b.45.m.t18:1 b.67.m.u18:1"')
+
+
+def order(c, names):                             # the parts began in this order
+    import re
+    got = re.findall(r"(b\.[0-9]+\.m\.[a-z0-9]+): begins", c.text())
+    return [] if got == names else [f"the order was {got}"]
+
+
+def part(name, names, needs=()):
+    def run(c):
+        speeds(c); c.conf.update(SW); c.start(name)
+        return c.finish(0, [n.replace(".", "[.]") + ": 1." + L for n in names] + list(needs) + [name + ": done"]) + order(c, names + names[::-1] if name in ("shift", "mix") else names)
+    return run
+
+
+def slow(c):
+    now = speeds(c); c.conf.update(SW); c.start("slow"); bad = c.finish(0, ["policy6: 1800 MHz at most from here on", "scaling_max_freq: 2256000 again", "slow: done"])
+    return bad + order(c, ["b.67.m.y", "b.67.m.t47", "b.6.m.t47", "b.67.m.t18", "b.67.m.t14", "b.6.m.t47", "b.67.m.t47", "b.67.m.y", "b.67.m.t18", "b.67.m.t14"]) + ([] if now() == "2256000" else [now()])
+
+
+def slow_killed(c):
+    now = speeds(c); c.conf.update(SW); c.start("slow"); c.until("slow: PID"); time.sleep(1)
+    was = now(); os.kill(c.p.pid, 9); c.p.wait(); time.sleep(3); c.stop = True
+    return [] if was == "1800000" and now() == "2256000" else [f"was {was}, now {now()}"]
+
+
+cases.update({"shift": part("shift", ["b.67.m.y", "b.67.m.b12", "b.67.m.r192", "b.67.m.f768", "b.67.m.e"]), "mix": part("mix", ["b.67.m.x", "b.67.m.z", "b.67.m.k", "b.67.m.l18", "b.67.m.r"]),
+              "sweep": part("sweep", ["b.67.m.y", "b.67.m.t47", "b.6.m.t47", "b.67.m.t18", "b.6.m.t47", "b.67.m.t47", "b.67.m.y", "b.67.m.t18"], ["b.67.m.t18: [0-9.]+ MHz"]),
+              "danger": part("danger", ["b.45.m.t18", "b.67.m.u18", "b.45.m.t18", "b.67.m.u18"]), "slow": slow, "slow-killed": slow_killed})
 run_all(Link, cases, sys.argv[5:], workers=4)
