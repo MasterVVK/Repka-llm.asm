@@ -1,0 +1,11 @@
+/dts-v1/;
+/plugin/;
+/* The Optane's PCIe line (pcie@fe150000) at 5 GT/s instead of 8: the driver takes its highest speed from here. */
+/ {
+	fragment@0 {
+		target-path = "/pcie@fe150000";
+		__overlay__ {
+			max-link-speed = <2>;
+		};
+	};
+};
