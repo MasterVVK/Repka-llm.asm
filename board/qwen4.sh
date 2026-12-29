@@ -9,6 +9,9 @@
 # stop ждёт, пока движок закончит сам, и никогда его не убивает.
 # RIVALS в qwen4.conf: службы, с которыми модель вместе не помещается или которым нужен тот же NPU. Пока хоть одна из них
 # работает, start отказывается. Если такую службу запустят позже, systemd сначала остановит модель и дождётся её конца.
+# LINK_GEN=2 в qwen4.conf: линия PCIe у Optane должна быть на 5 GT/s, иначе start отказывается. На 8 GT/s приёмник платы
+# ошибается, когда ядра 6 и 7 разом меняют нагрузку. На 5 GT/s линию ставит служба optane-gen2 или настройка загрузки
+# (board/README.ru.md); рядом должен лежать optane.py. Сам сценарий скорость линии не меняет.
 export LC_ALL=C.UTF-8
 cd "$(dirname "$0")" || exit 2
 UNIT=qwen4 SYS=/sys PROC=/proc SYSTEMD=() FLOOR=1536 T_START=70
@@ -16,6 +19,7 @@ MNT0=/mnt/repka-optane DEV0=/dev/nvme0n1p1 TALK_HOST=0.0.0.0 A76=4-7 A55=0-3 THR
 NPU= NPU_MIB=261        # память, которую берёт драйвер NPU: в MEM она не входит
 TALKS=                  # сколько разговоров модель помнит сразу; пусто: один
 RIVALS=
+LINK_GEN= GEN2_STATE=/run/optane-gen2.state     # что сказала служба optane-gen2 после загрузки
 . ./qwen4.conf || exit 2
 [ -n "$QWEN4_TEST" ] && . "$QWEN4_TEST"         # проверка на другой машине: свои пути
 
@@ -35,6 +39,13 @@ start() {
   [ "$(id -u)" = 0 ] || [ -n "$QWEN4_TEST" ] || no "нужен root"
   ! ends || no "модель ещё выключается: движок дочитывает начатое. Попробуйте через минуту"
   disk || no "диск Optane пропал, плата его не видит. Обычно помогает перезагрузка"
+  if [ -n "$LINK_GEN" ]; then   # (optane.py сначала спрашивает диск и только потом порт)
+    local l gt=5; [ "$LINK_GEN" = 2 ] || gt=8
+    [ "$(cut -d' ' -f1 "$GEN2_STATE" 2>/dev/null)" != down ] ||
+      no "линия Optane не поднялась после перевода на 5 GT/s. Диск трогать нельзя: выключите и включите питание платы"
+    l=$(OPTANE_GEN=$LINK_GEN SYS=$SYS python3 -I optane.py line 2>&1) ||
+      no "линия Optane не на $gt GT/s. Сейчас: $l. Служба optane-gen2: $(cat "$GEN2_STATE" 2>/dev/null || echo "после загрузки не работала")"
+  fi
   if ! mountpoint -q "$MNT0"; then mount -o ro,noatime "$DEV0" "$MNT0" || no "диск Optane ($DEV0) не подключается"; fi
   set -- $SIZES
   while [ $# -ge 2 ]; do
@@ -86,6 +97,7 @@ h = json.load(sys.stdin); print("Ответов с запуска: %d. Сейч�
     echo "Модель выключена."
   fi
   disk || echo "Диск Optane пропал, плата его не видит. Без него модель не работает, обычно помогает перезагрузка."
+  [ -z "$LINK_GEN" ] || echo "Линия Optane после загрузки: $(cat "$GEN2_STATE" 2>/dev/null || echo "служба optane-gen2 не работала")."
   echo "Плата: $(soc) °C, свободно $(avail) МиБ памяти${MMC:+, частота основного диска $(($(clock) / 1000000)) МГц}."
 }
 
