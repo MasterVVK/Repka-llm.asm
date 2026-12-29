@@ -51,6 +51,7 @@ SYS = os.environ.get("SYS", "/sys")
 A55, A76 = [int(c) for c in os.environ.get("A55", "0,1,2,3").split(",")], [int(c) for c in os.environ.get("A76", "4,5,6,7").split(",")]
 PARTS, EXPERT = ((0, 1179648), (1179648, 720896)), 1900544
 HOT = float(os.environ.get("HOT", 82))
+STOP_AT, WORST = int(os.environ.get("STOP_AT") or 0), 0     # so many new Receiver Errors of one port in a part with a rhythm (t, u): the parts after it are not run
 DIRECT = 0 if os.environ.get("NO_DIRECT") else os.O_DIRECT
 LINK = os.environ.get("NO_LINK") != "1"
 
@@ -170,8 +171,7 @@ def say(*a):
 
 def clear():
     """the port's event counters to 0, by the driver's own word for it"""
-    for f in optane.glob.glob(SYS + "/kernel/debug/*.pcie/err_event"):
-        with open(f, "w") as o: o.write("clear")
+    optane.clear()
 
 
 def supply():
@@ -253,7 +253,9 @@ def phase(R, text):
     after = optane.counters() if LINK else {}
     if LINK: s += f", the disk {disk_temp()}{', CPUs 6-7 at ' + power if wave else ''}; new errors of the link: {optane.grown(before, after)}"
     say(s)
-    return "full" if after.get("Receiver Error", 0) >= 255 else True
+    global WORST
+    WORST = max([n - before.get(k, 0) for k, n in after.items() if k.endswith("Receiver Error")] or [0])
+    return "full" if any(n >= optane.full(k) for k, n in after.items() if k.endswith("Receiver Error")) else True
 
 
 def main():
@@ -269,6 +271,8 @@ def main():
             time.sleep(float(os.environ.get("GAP", 0)))
             name, secs = p.split(":"); ok = phase(R, f"{name}:{float(secs) / less}")
         if not ok: break
+        if STOP_AT and p.split(":")[0].rsplit(".", 1)[-1][0] in "tu" and WORST >= STOP_AT:
+            say(f"{p.split(':')[0]}: {WORST} new Receiver Errors of one port, {STOP_AT} are enough to tell: nothing more is run"); break
     text, right = optane.line() if LINK else ("nothing was asked of the Optane", True)
     say(text)
     with R.go: R.over = True; R.go.notify_all()

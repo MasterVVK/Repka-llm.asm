@@ -151,9 +151,9 @@ SW = dict(SHIFT='"b.67.m.y:1 b.67.m.b12:1 b.67.m.r192:1 b.67.m.f768:1 b.67.m.e:1
           SWEEP='"b.67.m.y:1 b.67.m.t47:1 b.6.m.t47:1"', WORST='"b.67.m.t18:1"', WORST_SLOW='"b.67.m.t18:1 b.67.m.t14:1"', DANGER='"b.45.m.t18:1 b.67.m.u18:1"')
 
 
-def order(c, names):                             # the parts began in this order
+def order(c, names):                             # the parts began in this order; the guard's line about a long step repeats one
     import re
-    got = re.findall(r"(b\.[0-9]+\.m\.[a-z0-9]+): begins", c.text())
+    got = re.findall(r"^  \| \S+ (b\.[0-9]+\.m\.[a-z0-9]+): begins", c.text(), re.M)
     return [] if got == names else [f"the order was {got}"]
 
 
