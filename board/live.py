@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""live.py look | go: the Optane's PCIe line from 8 to 5 GT/s while the board runs. No setting of the start is changed: a switch-off of the power
-brings 8 GT/s back, and that is the only way back that this script knows.
+"""live.py look | go: the Optane's PCIe line from 8 to 5 GT/s while the board runs. No setting of the start is changed: the next start of
+the board, a plain restart too, brings 8 GT/s back. This script knows no way back.
 
 ONLY WITH THE OWNER'S WORD AND THE OWNER BESIDE THE POWER PLUG: if the line does not come up again, whoever asks the disk may hang the whole board.
 
