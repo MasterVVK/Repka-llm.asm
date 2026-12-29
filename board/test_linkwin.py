@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Runs linkwin.sh here, on a board of fakeboard.py with a made-up PCIe port and Optane.
 
-  test_linkwin.py WORK_DIR QEMU BURN [CASE...]        (BURN: burn.s built for AArch64)
+  test_linkwin.py WORK_DIR QEMU BURN WAVE [CASE...]        (BURN, WAVE: burn.s and wave.s built for AArch64)
 """
 import os, shutil, subprocess, sys, threading, time
 from fakeboard import EVENTS, Window, run_all
 
-WORK, QEMU, BURN = (os.path.abspath(p) for p in sys.argv[1:4]); HERE = os.path.dirname(os.path.abspath(__file__))
+WORK, QEMU, BURN, WAVE = (os.path.abspath(p) for p in sys.argv[1:5]); HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ["linkwin.sh", "guard.sh", "optane.py", "disktest.py"]
 
 
@@ -16,14 +16,14 @@ class Link(Window):
     def __init__(self, name):
         super().__init__(WORK, name); a = self.a; self.sleeps = "auto"
         for f in FILES: shutil.copy(os.path.join(HERE, f), self.pkg)
-        for n, s in (("burn", f"exec {QEMU} -cpu max {BURN} \"$@\""), ("xspack-arm64", 'echo "[xspack] $*: every CRC-32 right"')):
+        for n, s in (("burn", f"exec {QEMU} -cpu max {BURN} \"$@\""), ("wave", f"exec {QEMU} -cpu max {WAVE} \"$@\""), ("xspack-arm64", 'echo "[xspack] $*: every CRC-32 right"')):
             open(f"{self.pkg}/{n}", "w").write("#!/bin/bash\n" + s + "\n"); os.chmod(f"{self.pkg}/{n}", 0o755)
         self.file = self.d + "/xs0"; open(self.file, "wb").write(os.urandom(1900544 * 9 + 4096))
         self.link(); self.count = [0] * len(EVENTS); self.grow = 0
         a.disk("/dev/nvme0n1p1 ext4", 1, "259:1")
         a.exe("fsck.ext4", 'echo "Pass 1: Checking inodes, blocks, and sizes"; exit $(cat "${0%/*}/../fsck_rc")'); a.put("fsck_rc", "0\n")
         a.exe("mount", f'[ "$*" = "-t ext4 -o ro,noatime /dev/nvme0n1p1 {self.d}" ] || exit 9; echo "/dev/nvme0n1p1 ext4" > {a.d}/fm_source')
-        self.conf.update(MNT0=self.d, FILE=self.file, BYTES=os.path.getsize(self.file), IDLE='"idle:1 idle:1"', EVEN='"read:2 even:3"', FILE1=self.d + "/xs1", BYTES1=1900544 * 5 + 4096, WITHOUT='"idle:1 read:1 full:2 eight:2 eight:2"', MEMORY='"idle:1 read:1 mem:2 full:2 both:2 all:2"', GAP=1, RESTS='"rests:4:0.7:0.3 naps:2:0.15:0.35"')
+        self.conf.update(MNT0=self.d, FILE=self.file, BYTES=os.path.getsize(self.file), IDLE='"idle:1 idle:1"', EVEN='"read:2 even:3"', FILE1=self.d + "/xs1", BYTES1=1900544 * 5 + 4096, WITHOUT='"idle:1 read:1 full:2 eight:2 eight:2"', MEMORY='"idle:1 read:1 mem:2 full:2 both:2 all:2"', GAP=1, CAUSE='"core:3 corepulse:3 core57:3 corepulse57:3"', RESTS='"rests:4:0.7:0.3 naps:2:0.15:0.35"')
         os.environ.update(NO_DIRECT="1", OPTANE_DEV="/dev/null"); os.environ.setdefault("A55", "16,17,18,19"); os.environ.setdefault("A76", "20,21,22,23"); a.put("proc/mounts", "/dev/mmcblk0p1 / ext4 rw 0 0\n")
         self.lines = ""; self.stop = False; self.t = threading.Thread(target=self.driver, daemon=True); self.t.start()
 
@@ -42,7 +42,7 @@ class Link(Window):
             time.sleep(0.01)
 
     def start(self, part):
-        self.sums(FILES + ["burn", "xspack-arm64"]); self.a.put("conf.sh", "".join(f"{k}={v}\n" for k, v in self.conf.items()))
+        self.sums(FILES + ["burn", "wave", "xspack-arm64"]); self.a.put("conf.sh", "".join(f"{k}={v}\n" for k, v in self.conf.items()))
         env = dict(os.environ, PATH=self.a.d + "/bin:" + os.environ["PATH"], XSW_TEST=self.a.d + "/conf.sh", **self.env)
         self.p = subprocess.Popen(["bash", self.pkg + "/linkwin.sh", part], cwd="/", env=env, stdout=open(self.d + "/out.txt", "w"), stderr=subprocess.STDOUT)
 
@@ -99,4 +99,83 @@ cases = {
     "held": lambda c: (c.a.temp(2, 83), c.start("even"), c.finish(0, ["even: .*the A76 were stopped [23].. s for the heat"]))[2],
     "sums": lambda c: (c.start("nothing"), c.finish(2, []))[1],
 }
-run_all(Link, cases, sys.argv[4:], workers=4)
+def speeds(c, before=None, code=0, needs=(), never=(), start=True):       # policy6 as the kernel shows it
+    f = "sys/devices/system/cpu/cpufreq/policy6/"
+    for n, v in (("scaling_max_freq", "2256000"), ("cpuinfo_max_freq", "2256000"), ("scaling_cur_freq", "2016000"), ("scaling_available_frequencies", "408000 1416000 1608000 1800000 2016000 2256000")): c.a.put(f + n, v + "\n")
+    c.a.put("sys/class/regulator/regulator.33/name", "vdd_cpu_big1_s0\n"); c.a.put("sys/class/regulator/regulator.33/microvolts", "912500\n")
+    c.conf.update(SPEEDS='"2256000 2016000 1416000"', SPEED='"b.67.m.s:1"', PAUSE=0.1, STEPS='"b.4567.m.s:1 b.67.0.o:1 b.4567.m.g:1 b.6.3.y:1 b.45.6.h:1 q.67.m.s:1 b.67.m.c:1"', SHORT='"b.4567.m.s:1 b.67.m.c:1"')
+    before and before(c)
+    return lambda: open(c.a.d + "/" + f + "scaling_max_freq").read().strip()
+
+
+def do_speeds(c):
+    now = speeds(c); seen = set(); c.start("speeds")
+    while c.p.poll() is None: seen.add(now()); time.sleep(0.05)
+    t = "b.67.m.s: 1.[0-9]+ s, .*CPUs 6-7 at 2016 MHz 912.5 mV; new errors of the link: none"
+    bad = c.finish(0, ["speed1-2256: rc 0", "speed2-2016: rc 0", "speed3-1416: rc 0", "speed4-1416: rc 0", "speed5-2016: rc 0", "speed6-2256: rc 0", t, "policy6: 1416 MHz at most", "scaling_max_freq: 2256000 again", "speeds: done"])
+    return bad + ([] if now() == "2256000" and seen == {"2256000", "2016000", "1416000", ""} - {""} | (seen & {""}) else [f"speeds {seen}, now {now()}"])
+
+
+def killed(c):
+    now = speeds(c); c.start("speeds")
+    if c.until("speed2-2016: PID"): pass
+    was = now(); os.kill(c.p.pid, 9); c.p.wait(); time.sleep(3); c.stop = True
+    return [] if was == "2016000" and now() == "2256000" else [f"was {was}, now {now()}"]
+
+
+def hot(c):
+    now = speeds(c); c.start("speeds")
+    if c.until("speed2-2016: PID"): c.a.temp(1, 86)
+    return c.finish(6, ["STOP in speed2-2016: .* at 86 C", "scaling_max_freq: 2256000 again"]) + ([] if now() == "2256000" else [now()])
+
+
+def limited(c):
+    now = speeds(c, lambda c: c.a.put("sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq", "1800000\n")); c.start("speeds")
+    return c.finish(9, ["scaling_max_freq was 1800000 at the end, not 2256000: nothing more is run"], ["speed2"]) + ([] if now() == "1800000" else [now()])
+
+
+def full(c):                                     # so many errors that the counter is full: the same again, shorter, and not a third time
+    speeds(c); c.conf["STEPS"] = '"b.67.m.s:2"'; c.grow = 40; c.start("steps"); bad = c.finish(0, ["b.67.m.s: 2.[0-9]+ s.*Receiver Error .255 .full", "b.67.m.s: begins, 0.25 s", "b.67.m.s: 0.2[0-9]+ s, .*Receiver Error .(40|80|120|160|200)", "steps: done"]); t = c.text()
+    return bad + ([] if "begins, 0.031" not in t else ["a third time"])
+
+
+L = "[0-9.]+ s, .*CPUs 6-7 at 2016 MHz 912.5 mV; new errors of the link: none"
+cases.update({"steps": lambda c: (speeds(c), c.start("steps"), c.finish(0, [n + ": 1." + L for n in ("b.4567.m.s", "b.67.0.o", "b.4567.m.g", "b.6.3.y", "b.45.6.h", "b.67.m.c")] + ["q.67.m.s: 1.[0-9]+ s; hottest", "steps: done"]))[2],
+         "short": lambda c: (speeds(c), c.start("short"), c.finish(0, ["b.4567.m.s: 1." + L + "(.|\n)*b.67.m.c: 1." + L + "(.|\n)*b.67.m.c: 1." + L + "(.|\n)*b.4567.m.s: 1." + L, "short: done"]))[2],
+         "speeds": do_speeds, "killed": killed, "hot": hot, "limited": limited, "full": full,
+         "lost": lambda c: (speeds(c), c.conf.update(SILENT=3), c.event("steps", c.a.silent, 0.2), c.finish(3, ["STOP in steps: the Optane has not answered for [4-9] s"]))[3],
+         "nvme": lambda c: (speeds(c), c.event("steps", lambda: c.kernel("[  900.000000] nvme nvme0: controller is down; will reset: CSTS=0xffffffff\n")), c.finish(3, ["STOP in steps: the kernel's log: .*controller is down"]))[2], "gen2-short": lambda c: (speeds(c), setattr(c, "env", dict(OPTANE_GEN="2")), c.link(2, 256), c.start("short"), c.finish(0, ["link 5 GT/s x1", "b.4567.m.s: 1." + L, "short: done"]))[4]})
+cases["cause"] = lambda c: (c.start("cause"), c.finish(0, ["core: 3.. s, .*new errors of the link: none", "corepulse: 3.. s, .*new errors of the link: none", "core57: 3.. s", "corepulse57: 3.. s", "cause: done"]))[1]
+# the bursts that were added on 29.12.2026: shift, mix, sweep, slow, danger
+SW = dict(SHIFT='"b.67.m.y:1 b.67.m.b12:1 b.67.m.r192:1 b.67.m.f768:1 b.67.m.e:1"', MIX='"b.67.m.x:1 b.67.m.z:1 b.67.m.k:1 b.67.m.l18:1 b.67.m.r:1"',
+          SWEEP='"b.67.m.y:1 b.67.m.t47:1 b.6.m.t47:1"', WORST='"b.67.m.t18:1"', WORST_SLOW='"b.67.m.t18:1 b.67.m.t14:1"', DANGER='"b.45.m.t18:1 b.67.m.u18:1"')
+
+
+def order(c, names):                             # the parts began in this order
+    import re
+    got = re.findall(r"(b\.[0-9]+\.m\.[a-z0-9]+): begins", c.text())
+    return [] if got == names else [f"the order was {got}"]
+
+
+def part(name, names, needs=()):
+    def run(c):
+        speeds(c); c.conf.update(SW); c.start(name)
+        return c.finish(0, [n.replace(".", "[.]") + ": 1." + L for n in names] + list(needs) + [name + ": done"]) + order(c, names + names[::-1] if name in ("shift", "mix") else names)
+    return run
+
+
+def slow(c):
+    now = speeds(c); c.conf.update(SW); c.start("slow"); bad = c.finish(0, ["policy6: 1800 MHz at most from here on", "scaling_max_freq: 2256000 again", "slow: done"])
+    return bad + order(c, ["b.67.m.y", "b.67.m.t47", "b.6.m.t47", "b.67.m.t18", "b.67.m.t14", "b.6.m.t47", "b.67.m.t47", "b.67.m.y", "b.67.m.t18", "b.67.m.t14"]) + ([] if now() == "2256000" else [now()])
+
+
+def slow_killed(c):
+    now = speeds(c); c.conf.update(SW); c.start("slow"); c.until("slow: PID"); time.sleep(1)
+    was = now(); os.kill(c.p.pid, 9); c.p.wait(); time.sleep(3); c.stop = True
+    return [] if was == "1800000" and now() == "2256000" else [f"was {was}, now {now()}"]
+
+
+cases.update({"shift": part("shift", ["b.67.m.y", "b.67.m.b12", "b.67.m.r192", "b.67.m.f768", "b.67.m.e"]), "mix": part("mix", ["b.67.m.x", "b.67.m.z", "b.67.m.k", "b.67.m.l18", "b.67.m.r"]),
+              "sweep": part("sweep", ["b.67.m.y", "b.67.m.t47", "b.6.m.t47", "b.67.m.t18", "b.6.m.t47", "b.67.m.t47", "b.67.m.y", "b.67.m.t18"], ["b.67.m.t18: [0-9.]+ MHz"]),
+              "danger": part("danger", ["b.45.m.t18", "b.67.m.u18", "b.45.m.t18", "b.67.m.u18"]), "slow": slow, "slow-killed": slow_killed})
+run_all(Link, cases, sys.argv[5:], workers=4)

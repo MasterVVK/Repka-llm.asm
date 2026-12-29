@@ -311,6 +311,32 @@ as_it_was() {
   if [ "$(rd "$c")" = "$was" ]; then rm -f "$OUT/awake"; say "$c: $was again"; return 0; fi
   say "$c IS $(rd "$c"), it was $was: put it back by hand"; return 1
 }
+FAST_CORES=${FAST_CORES:-policy4 policy6}
+speed_limit() { # KHZ: the A76 run no faster than that until speed_back. What was there is in $OUT/speed before anything is written, so that the_end and keeper can put it back. A new start of the board puts it back too
+  local p f was
+  : > "$OUT/speed" || quit 2 "$OUT/speed cannot be written: not started"
+  for p in $FAST_CORES; do
+    f=$SYS/devices/system/cpu/cpufreq/$p/scaling_max_freq; was=$(rd "$f")
+    [[ $was =~ ^[0-9]+$ ]] && [ "$was" = "$(rd "${f%/*}/cpuinfo_max_freq")" ] || quit 2 "$f: $was, not the highest speed: not started"
+    [[ " $(rd "${f%/*}/scaling_available_frequencies") " == *" $1 "* ]] || quit 2 "$p has no speed of $1 kHz: not started"
+    echo "$f $was" >> "$OUT/speed"
+  done
+  while read -r f was; do
+    { echo "$1" > "$f"; } 2>/dev/null
+    [ "$(rd "$f")" = "$1" ] || quit 2 "$f cannot be set to $1: not started"
+  done < "$OUT/speed"
+  say "$FAST_CORES: $(($1 / 1000)) MHz at most from here on"
+}
+speed_back() {
+  local f was bad=0
+  [ -e "$OUT/speed" ] || return 0
+  while read -r f was; do
+    { echo "$was" > "$f"; } 2>/dev/null
+    if [ "$(rd "$f")" = "$was" ]; then say "$f: $was again"; else say "$f IS $(rd "$f"), it was $was: put it back by hand"; bad=1; fi
+  done < "$OUT/speed"
+  [ $bad = 0 ] && rm -f "$OUT/speed"
+  return $bad
+}
 slept() { # MS: what the log says of the controller's sleep since its count was MS
   local n; [ -n "$SLEEPER" ] || return 0
   n=$(rd "$SLEEPER"); [ "$n" != n/a ] && [ "$1" != n/a ] && echo "; the controller slept $((n - $1)) ms"
@@ -437,6 +463,7 @@ the_end() {
   [ -z "$LAST" ] || $LAST || rc=9
   drop || rc=1
   as_it_was || rc=1
+  speed_back || rc=1
   swap_off || rc=1
   net_off || rc=1
   if [ -n "$WATCH" ]; then              # (a connection that hangs does not hold the window)
@@ -473,6 +500,7 @@ keeper() { # the script killed outright (KILL): its trap does not run, so this d
     if [ -e "$f" ]; then echo "the script was killed; $f IS STILL THERE"; else echo "the script was killed; $f ${DROPPED:-is not finished}: removed"; fi >> "$LOG"
   done < "$OUT/made"
   as_it_was
+  speed_back
   swap_off
   net_off
 }
