@@ -13,7 +13,21 @@ what the PCIe port has counted. Nothing is written.
   eight:S       the same, and the four A55 compute too, at the lowest priority, so that the reads do not wait for them
   rests:S:W:R   both for W s, then both stop for R s, again and again, as with the engine's --cool: the longer the hotter
                 the board is above 80 C (W * (t - 80) / 4 s, 3 * W at most)
+  beat:S:W:R    the disk for W s, then alone for R s, the A76 idle: the engine's reads in bursts, without its computing
+  pulse:S       the disk without a pause; the four A76 work and sleep in turn, all at the same moment, thousands of times a
+                second, as between two jobs of the engine (./wave p)
+  copy:S        the disk without a pause; the four A76 write memory as fast as it goes (./wave w)
+  core:S        the disk without a pause; the four A76 compute from their L1 caches, as much as a core can, and never wait for memory
+                (./wave c)
+  corepulse:S   the same, but the A76 work and sleep in turn, all at the same moment, as in pulse (./wave d)
+  core57:S, corepulse57:S   the same two on the last three A76 only (CPUs 5-7)
   naps:S:W:R    the A76 without a pause; the disk for W s, then alone for R s
+  b.CPUS.PERIOD.WAIT:S     the disk without a pause; the CPUS (such as 67) compute as in core and wait, in turn, all at the same moment (./wave b).
+                PERIOD, how long each of the two lasts: 0 5 us, 1 11 us, 2 21, 3 43, 4 85, 5 171, 6 341, 7 683, 8 1365, 9 2731 us, m 3 to 6
+                in turn. WAIT: s sleep in WFE; y awake, doing nothing; o awake, and every second one of the CPUS works while the others
+                wait; g awake, CPUs 4 and 5 work while 6 and 7 wait; h all of them half of the work, evenly; c no wait at all
+  q.CPUS.PERIOD.WAIT:S     the same with the disk left alone
+                When a counter of the port is full after it, the same again for an eighth of the time, and once more: so that it is counted
 
 CLEAR=1 in the environment: the port's counters are set to 0 before each phase (they are full at 255, some at 15).
 NO_LINK=1: FILE lies on another disk and nothing is asked of the Optane, which need not be there.
@@ -114,10 +128,19 @@ class Load:
     def __init__(self):
         self.p, self.on = [], False
 
-    def begin(self, args, small=()):
+    def waves(self, cpus, period, wait):
+        """./wave b (or c) on each of the CPUS; the first of them wakes the others"""
+        for k, c in enumerate(cpus):
+            late = {"o": k % 2, "g": c in A76[2:]}.get(wait, 0)
+            a = ["c"] if wait == "c" else ["b", period, wait if wait in "sh" else "y", str(int(late))] + ["wakes"] * (k == 0)
+            self.p.append(subprocess.Popen(os.environ.get("WAVE", HERE + "/wave").split() + a, preexec_fn=lambda c=c: os.sched_setaffinity(0, {c})))
+        self.on = True
+
+    def begin(self, args, small=(), n=4):
         def place(c): os.sched_setaffinity(0, {c}); os.nice(19 if c in small else 0)
-        for c in A76 + list(small):
-            self.p.append(subprocess.Popen(os.environ.get("BURN", HERE + "/burn").split() + args, preexec_fn=lambda c=c: place(c)))
+        program = (os.environ.get("WAVE", HERE + "/wave") if args[:1] in (["p"], ["w"], ["c"], ["d"]) else os.environ.get("BURN", HERE + "/burn")).split()
+        for c in A76[-n:] + list(small):                                         # the first of them wakes the others (wave p, wave d)
+            self.p.append(subprocess.Popen(program + args + ["wakes"] * (args[:1] in (["p"], ["d"]) and c == A76[-n]), preexec_fn=lambda c=c: place(c)))
         self.on = True
 
     def turn(self, on):
@@ -143,25 +166,44 @@ def clear():
         with open(f, "w") as o: o.write("clear")
 
 
+def supply():
+    """the speed and the voltage of the last two A76 now; both from the kernel's own notes"""
+    def rd(p):
+        try:
+            with open(p) as f: return f.read().strip()
+        except OSError: return ""
+    mv = [rd(d + "/microvolts") for d in optane.glob.glob(SYS + "/class/regulator/regulator*") if rd(d + "/name") == "vdd_cpu_big1_s0"]
+    mhz = rd(SYS + "/devices/system/cpu/cpufreq/policy6/scaling_cur_freq")
+    return (str(int(mhz) // 1000) if mhz.isdigit() else "-") + " MHz " + (f"{int(mv[0]) / 1000:g}" if mv and mv[0].isdigit() else "-") + " mV"
+
+
 def phase(R, text):
     kind, *v = text.split(":"); v = [float(x) for x in v]
+    wave = kind.split(".") if kind[:2] in ("b.", "q.") else None
     secs, work, rest = v[0], v[1] if len(v) > 1 else 0.0, v[2] if len(v) > 2 else 0.0
     L = Load()
     if LINK and not optane.answers(): say(f"{kind}: the disk does not answer: not begun"); return False
     if LINK and os.environ.get("CLEAR") == "1": clear()
     before = optane.counters() if LINK else {}                                      # (read again at the end only, when the disk still answers: optane.py)
     R.bytes, R.slow, R.first = 0, 0.0, []
-    load = dict(even=[], rests=[], naps=[], mem=["m"], both=["m"], full=["m", "s"], all=["m", "s"], eight=["m", "s"]).get(kind)
-    say(f"{kind}: begins, {secs:.0f} s")
-    if load is not None: L.begin(load, A55 if kind == "eight" else ())
+    load = dict(even=[], rests=[], naps=[], mem=["m"], both=["m"], full=["m", "s"], all=["m", "s"], eight=["m", "s"],
+                pulse=["p"], copy=["w"], core=["c"], corepulse=["d"], core57=["c"], corepulse57=["d"]).get(kind)
+    if wave: load = ["wave"]
+    say(f"{kind}: begins, {secs:.3g} s")
+    if wave:
+        cpus = [A76[int(c) - 4] for c in wave[1]]
+        L.waves(cpus, "m", "c"); time.sleep(0.3); L.end()                         # steady work, so that the cores have their full speed when it begins
+        L.waves(cpus, wave[2], wave[3])
+    elif load is not None: L.begin(load, A55 if kind == "eight" else (), 3 if kind.endswith("57") else 4)
     t0 = now = time.monotonic(); held = 0.0; hot = False; pauses = 0; paused = 0.0; most = 0.0; told = False; seen = 0.0
     turn = t0                                                                    # when the current stretch of work began
-    reads = kind not in ("idle", "mem", "full")
+    reads = kind not in ("idle", "mem", "full") and kind[:2] != "q."
+    power = ""
     if reads: R.last = t0; R.start()
     try:
         while True:
             time.sleep(0.02); last, now = now, time.monotonic()
-            if now - seen > 0.25: seen, t = now, hottest(); most = max(most, t)
+            if now - seen > 0.25: seen, t = now, hottest(); most = max(most, t); power = supply() if wave else ""
             if R.failed: say(f"{kind}: {now - t0:.2f} s into it, {now - turn:.3f} s after the last pause: {R.failed}"); return False
             if now - t0 >= secs: break
             if load is not None and kind != "rests":                          # the board's own limit comes first
@@ -189,7 +231,7 @@ def phase(R, text):
         R.on = False
         L.end()
     took = time.monotonic() - t0
-    s = f"{kind}: {took:.1f} s"
+    s = f"{kind}: {took:.{2 if wave else 1}f} s"
     if reads: s += f", {R.bytes / 1e9:.1f} GB, {R.bytes / 1e6 / (took - paused):.0f} MB/s; the longest read {1000 * R.slow:.1f} ms"
     if pauses:
         f = sorted(R.first)
@@ -197,9 +239,10 @@ def phase(R, text):
     if held: s += f"; the A76 were stopped {held:.1f} s for the heat"
     s += f"; hottest {most:.0f} C"
     if LINK and not optane.answers(): say(s + "; the disk does not answer any more"); return False
-    if LINK: s += f", the disk {disk_temp()}; new errors of the link: {optane.grown(before, optane.counters())}"
+    after = optane.counters() if LINK else {}
+    if LINK: s += f", the disk {disk_temp()}{', CPUs 6-7 at ' + power if wave else ''}; new errors of the link: {optane.grown(before, after)}"
     say(s)
-    return True
+    return "full" if after.get("Receiver Error", 0) >= 255 else True
 
 
 def main():
@@ -209,7 +252,12 @@ def main():
     ok = True
     for k, p in enumerate(sys.argv[2:]):
         if k: time.sleep(float(os.environ.get("GAP", 0)))
-        if not phase(R, p): ok = False; break
+        ok = phase(R, p)
+        for less in (8, 64):                                                     # too many to be counted: a shorter time
+            if ok != "full" or p[:2] not in ("b.", "q."): break
+            time.sleep(float(os.environ.get("GAP", 0)))
+            name, secs = p.split(":"); ok = phase(R, f"{name}:{float(secs) / less}")
+        if not ok: break
     text, right = optane.line() if LINK else ("nothing was asked of the Optane", True)
     say(text)
     with R.go: R.over = True; R.go.notify_all()
