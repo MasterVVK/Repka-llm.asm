@@ -267,6 +267,7 @@ _start:
         FLAG    flg_xsidle, .Lopt_xsidle
         FLAG    flg_xsshare, .Lopt_xsshare
         FLAG    flg_xsnpu, .Lopt_xsnpu
+        FLAG    flg_xsnmin, .Lopt_xsnmin
         FLAG    flg_cool, .Lopt_cool
         FLAG    flg_coolfrom, .Lopt_coolfrom
         FLAG    flg_loadrate, .Lopt_xsrate
@@ -539,6 +540,11 @@ _start:
 .Lopt_xsnpu:                            // xstore.s
         mov     x0, #1
         ADR_L   x1, xs_opt_npu
+        str     x0, [x1]
+        b       .Lnext
+.Lopt_xsnmin: NEXT_ARG x0               // xstore.s
+        bl      parse_u64
+        ADR_L   x1, xs_opt_nmin
         str     x0, [x1]
         b       .Lnext
 .Lopt_cool: NEXT_ARG x0              // cool.s
@@ -1042,7 +1048,11 @@ _start:
         ldr     x0, [x25, #CTX_IS_HYB]  // it, and its tokens (srv_snapshot)
         cbz     x0, 58f
         bl      srv_snapshot
-58:     ADR_L   x9, smp_from            // the answer begins here: for the
+58:     ADR_L   x9, g_npu_on            // whether the NPU read the prompt, for the
+        ldr     x10, [x9]               // answer's last frame: the MTP block's
+        ADR_L   x9, srv_npu             // entries and drafts put g_npu_on out
+        str     x10, [x9]
+        ADR_L   x9, smp_from            // the answer begins here: for the
         ldr     x10, [x25, #CTX_BUF_PROMPT] // penalties (sample.s), of whose
         stp     x23, x10, [x9]          // tokens there is none yet, and for
         mov     x0, x23                 // --keep-script
@@ -2114,6 +2124,8 @@ _start:
         csel    x1, xzr, x1, ne
 1:      ADR_L   x9, g_npu_on
         str     x1, [x9]
+        ADR_L   x9, srv_npu             // (for a prompt that is stopped early)
+        str     x1, [x9]
         cbz     x1, .Lprompt
         bl      npu_prompt_reset
         b       .Lprompt
@@ -2183,7 +2195,7 @@ _start:
         ldp     x1, x2, [x24, #O_T2]    // O_T2, O_T3
         sub     x1, x2, x1
         stp     x0, x1, [x9, #16]
-        ADR_L   x10, g_npu_on
+        ADR_L   x10, srv_npu
         ldr     x10, [x10]
         ADR_L   x11, tk_here            // the talk's number beside it
         ldr     x11, [x11, #TK_NO]
@@ -3632,6 +3644,7 @@ flg_cool: .asciz "--cool"
 flg_coolfrom: .asciz "--cool-from"
 flg_xsshare: .asciz "--xs-share"
 flg_xsnpu: .asciz "--xs-npu"
+flg_xsnmin: .asciz "--xs-npu-min"
 flg_loadrate: .asciz "--load-rate"
 msg_err_xsgpu: .asciz "[asm-llm] --gpu does not go with experts on disk (--xs)\n"
 flg_temp:  .asciz "--temp"
@@ -3803,7 +3816,8 @@ msg_usage:
         .ascii "  --xs-share           With --xs: --xs-mem is for the experts and the talk together: they give way as the talk grows\n"
         .ascii "                       towards --ctx tokens and come back when the next one is shorter\n"
         .ascii "  --xs-npu             With --xs and --npu: in a prompt the experts with the most tokens run on the NPU as well: faster\n"
-        .ascii "                       from about 500 tokens on, for 52 MiB more of its memory\n"
+        .ascii "                       with long texts, for 52 MiB more of its memory\n"
+        .ascii "  --xs-npu-min <N>     With --xs-npu: only in parts of a prompt of N tokens or more (1536): shorter ones wait for the disk\n"
         .ascii "  --cool <C>           Qwen3.5 and Qwen4: while a sensor of the board shows more than this, the engine rests between two\n"
         .ascii "                       steps, the longer the hotter it is: a long text or answer takes more time and no board gets\n"
         .ascii "                       much warmer (default 0: never); --cool-from <file>: this file tells the temperature, in\n"
@@ -3869,6 +3883,7 @@ srv_ts0:  .skip 16                      // timeout 0 of srv_stopped
 srv_byte: .skip 8
 srv_cut:  .skip 8                       // stopped between its parts: its tokens
 srv_wslot: .skip 8                      // the slot of q35_cut's snapshot
+srv_npu:  .skip 8                       // 1: the NPU read the prompt of the request
 srv_kept: .skip 8                       // the tokens at its start not run
 srv_same: .skip 8                       // 1: that may be all of them (srv_reuse)
 mtp_from: .skip 8                       // the first MTP entry a prompt makes

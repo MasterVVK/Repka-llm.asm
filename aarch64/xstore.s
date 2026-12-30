@@ -133,7 +133,7 @@
         .global xs_pass_open, xs_pass_ahead, xs_pass_expert, xs_pass_done, xs_run, xs_early
         .global xs_path, xs_opt_mem, xs_opt_cpus, xs_opt_thr, xs_opt_check, xs_opt_keep, xs_opt_rate
         .global xs_opt_awake, xs_awake, xs_fail, xs_load, xs_opt_idle, xs_idle
-        .global xs_opt_npu, xs_npu
+        .global xs_opt_npu, xs_opt_nmin, xs_npu
         .global xs_parse_cpus, xs_warm, xs_gone, xs_victim, xs_unpin, xs_drain
 
 // void xs_open(void): for a model whose experts are in store files: the files
@@ -2017,7 +2017,11 @@ xs_run:
 xs_npu:
         ADR_L   x9, xs_opt_npu
         ldr     x9, [x9]
-        cbnz    x9, 1f
+        ADR_L   x10, xs_opt_nmin                // (a short pass waits for the
+        ldr     x10, [x10]                      // disk, not for the threads)
+        cmp     x3, x10
+        ccmp    x9, #0, #4, hs
+        b.ne    1f
         mov     x0, #0
         ret
 1:      stp     x29, x30, [sp, #-XN_SZ]!
@@ -2391,6 +2395,10 @@ xs_opt_rate: .skip 8                            // --load-rate, MB/s (0: no limi
 xs_opt_awake: .skip 8                               // --xs-awake, ms (0: never)
 xs_opt_idle: .skip 8                             // --xs-idle
 xs_opt_npu: .skip 8                             // --xs-npu
+        .data
+        .balign 8
+xs_opt_nmin: .quad 1536                        // --xs-npu-min: tokens of a pass
+        .bss
 xs_due: .skip 8                                 // xs_pace: ns, when the bytes read were due
 xs_ord: .skip XS_NMAX * 4                       // xs_need: by position the index among the
 xs_oe:  .skip XS_NMAX * 4                       // named, the expert
